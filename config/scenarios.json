@@ -1,0 +1,16 @@
+{
+  "scenarios": [
+    {
+      "id": "59e2d227-3b95-4470-9092-0ee9f0faf102",
+      "name": "test",
+      "trigger": "test",
+      "enabled": true,
+      "steps": [
+        {
+          "type": "speak",
+          "text": "Running test"
+        }
+      ]
+    }
+  ]
+}

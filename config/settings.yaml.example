@@ -1,0 +1,24 @@
+llm:
+  api_key: ''
+  model: gemini-3.1-flash-lite
+  provider: gemini
+memory:
+  enabled: true
+  provider: mem0
+system:
+  listening_mode: continuous
+  wake_word: hey_jarvis
+whisper:
+  auto_dictionary_learning: true
+  custom_dictionary:
+    Zac: Zack
+    zat: zack
+    chatbot: chatwoot
+  deepgram_api_key: ''
+  dictation_mode: Prose
+  languages:
+  - english
+  mode: openai_api
+  model: base
+  openai_api_key: ''
+  smart_dictation_enabled: false
