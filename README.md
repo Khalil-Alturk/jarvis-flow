@@ -75,6 +75,14 @@ Provides immediate, global visual feedback of Jarvis's active states across all 
     python main.py
     ```
 
+### 🧩 Chrome Extension Installation
+To enable browser DOM automation (for scrolling, clicking web elements, and reading page contents):
+1. Open Google Chrome and go to `chrome://extensions/`.
+2. Turn on **Developer mode** using the toggle switch in the top-right corner.
+3. Click the **Load unpacked** button in the top-left corner.
+4. Select the `extension/` folder inside the cloned `jarvis-flow` directory.
+5. The extension will automatically connect to the Jarvis Flow WebSocket server on port 5050.
+
 ---
 
 ## 🎨 Personalizing Cursors
