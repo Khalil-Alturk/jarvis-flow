@@ -93,14 +93,15 @@ class Ear:
         
         try:
             while True:
-                if self.app_state:
-                    # Respect global GUI pause commands
-                    if self.app_state.is_paused:
+                # Respect global GUI pause commands or config toggle
+                if (self.app_state and self.app_state.is_paused) or (self.config and not self.config.ear_enabled):
+                    if self.app_state:
                         self.app_state.status = "Paused"
-                        time.sleep(0.5)
-                        continue
-                    elif self.app_state.status == "Idle":
-                        self.app_state.status = "Listening for wake word"
+                    time.sleep(0.5)
+                    continue
+                    
+                if self.app_state and self.app_state.status == "Idle":
+                    self.app_state.status = "Listening for wake word"
 
                 # Read audio block
                 data = stream.read(self.CHUNK, exception_on_overflow=False)

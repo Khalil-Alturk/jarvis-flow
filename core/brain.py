@@ -52,41 +52,15 @@ class Brain:
             logger.warning("API Key not found. LLM services may fail to connect.")
             
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+        self._gemini_client = self.client
+        self._gemini_key = self.api_key
+        self._openai_client = None
+        self._openai_key = None
+        
         self.model = "gemini-3.1-flash-lite" 
         self.conversation_history = []
+        self.consecutive_failures = 0
         
-        # System instruction prompt for intent categorization
-        self.system_instruction = """
-You are the brain of a desktop voice assistant named Jarvis.
-Your task is to parse the user's command and output a JSON object representing the intent.
-
-**SAFETY PROTOCOL (applies ONLY when action is "browser_extension")**:
-1. NEVER target "Delete", "Remove", or "Trash" buttons unless the user explicitly asks.
-2. Keep interactions focused strictly on the user's positive goal.
-
-Note: "system_control" is a valid action for closing, minimizing, or maximizing windows.
-
-The JSON must have the following keys:
-- "response": a brief conversational reply to the user
-- "action": one of "media_control", "open_app", "web_search", "system_control", "browser_extension", "unknown"
-- "target": the application or subject
-- "command": the specific command (e.g., "pause", "play", "close", "open", "https://youtube.com")
-
-**If action is "browser_extension"**, you MUST also include these extra keys:
-- "operation": one of "click", "type", "type_contenteditable", "press_enter", "scroll", "scroll_up", "read_text", "get_page_info", "navigate", "open_tab"
-- "selector": a CSS selector targeting the element (e.g., "#search", "a[href*='video']"). Default "" for operations like scroll, get_page_info, navigate, open_tab.
-- "value": text to type (for type/type_contenteditable), scroll amount in pixels (for scroll/scroll_up), or URL to load/open (for navigate/open_tab). Default "" for click.
-- "index": which element to target if multiple match (0-indexed). Default 0.
-
-**Explanation of Operations**:
-- "click", "type", "type_contenteditable", "press_enter", "scroll", "scroll_up", "read_text", "get_page_info": run within the current active webpage DOM.
-- "navigate": loads a new URL in the current tab. Specify the URL in "value" (e.g., "https://youtube.com").
-- "open_tab": opens a new tab. Specify the URL in "value" (e.g., "https://youtube.com").
-
-If the user's message contains a `[Current page DOM context]` block, use the provided list of elements to identify the correct selectors for "browser_extension" operations.
-
-Respond ONLY with valid JSON. Do not include markdown formatting or any other text.
-"""
         logger.info(f"Brain initialized. Ready to parse intents using {self.model}.")
 
     def process_command(self, text_command: str):
@@ -132,8 +106,13 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
         intent = self._generate_intent()
         
         # 3. Retrieve DOM elements context from extension if intent needs browser selectors
-        if intent and intent.get("action") == "unknown":
-            logger.info("Action is unknown. Requesting DOM snapshot for context...")
+        needs_dom = intent.get("action") == "unknown" or (
+            intent.get("action") == "browser_extension" and 
+            not intent.get("selector") and 
+            intent.get("operation") not in ["navigate", "open_tab"]
+        )
+        if intent and needs_dom:
+            logger.info("Action requires DOM. Requesting DOM snapshot for context...")
             from core.server import request_dom_snapshot
             dom = request_dom_snapshot(timeout=5)
             if dom:
@@ -170,6 +149,11 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
                 
             # Trigger OS interactions
             success = self.hands.execute_intent(intent)
+            if success:
+                self.consecutive_failures = 0
+            else:
+                self.consecutive_failures += 1
+
             if not success and intent.get("action") == "open_app":
                 # Trigger visual fallback click if application window could not be opened natively
                 target = intent.get("target")
@@ -192,6 +176,7 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
                     "results": [{"status": "success" if success else "error", "action": str(intent)}]
                 })
         else:
+            self.consecutive_failures += 1
             logger.warning("Failed to parse intent from command.")
             sound_fx.play_sound("failed")
             
@@ -218,20 +203,45 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
         """
         provider = self.config.llm_provider if self.config else "gemini"
         model_name = self.config.llm_model if self.config else "gemini-3.1-flash-lite"
+        system_instruction = self.config.system_prompt if self.config else ""
         
+        # --- Automatic Screenshot on Consecutive Failures ---
+        screenshot_data = None
+        if self.consecutive_failures >= 2:
+            logger.info("Consecutive failures detected. Attaching screenshot for visual context.")
+            try:
+                import pyautogui
+                from io import BytesIO
+                screenshot = pyautogui.screenshot()
+                img_byte_arr = BytesIO()
+                screenshot.save(img_byte_arr, format='PNG')
+                screenshot_data = img_byte_arr.getvalue()
+            except Exception as e:
+                logger.error(f"Failed to attach screenshot: {e}")
+
         try:
             if provider == "gemini":
                 api_key = self.config.llm_api_key if self.config and self.config.llm_api_key else os.environ.get("GEMINI_API_KEY")
-                client = genai.Client(api_key=api_key) if api_key else self.client
+                if not self._gemini_client or self._gemini_key != api_key:
+                    self._gemini_client = genai.Client(api_key=api_key) if api_key else self.client
+                    self._gemini_key = api_key
+                client = self._gemini_client
                 if not client:
                     logger.error("Gemini API Key missing.")
                     return None
                     
+                contents = list(self.conversation_history)
+                if screenshot_data:
+                    last_msg = contents[-1].copy()
+                    last_msg["parts"] = list(last_msg["parts"])
+                    last_msg["parts"].append({"mime_type": "image/png", "data": screenshot_data})
+                    contents[-1] = last_msg
+
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=self.conversation_history,
+                    contents=contents,
                     config=types.GenerateContentConfig(
-                        system_instruction=self.system_instruction,
+                        system_instruction=system_instruction,
                         response_mime_type="application/json",
                     ),
                 )
@@ -249,7 +259,10 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
                     role = "assistant" if msg["role"] == "model" else "user"
                     messages.append({"role": role, "content": msg["parts"][0]["text"]})
                     
-                client = openai.OpenAI(api_key=api_key)
+                if not self._openai_client or self._openai_key != api_key:
+                    self._openai_client = openai.OpenAI(api_key=api_key)
+                    self._openai_key = api_key
+                client = self._openai_client
                 response = client.chat.completions.create(
                     model=model_name,
                     messages=messages,
@@ -311,7 +324,10 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
         try:
             if provider == "gemini":
                 api_key = self.config.llm_api_key if self.config and self.config.llm_api_key else os.environ.get("GEMINI_API_KEY")
-                client = genai.Client(api_key=api_key) if api_key else self.client
+                if not self._gemini_client or self._gemini_key != api_key:
+                    self._gemini_client = genai.Client(api_key=api_key) if api_key else self.client
+                    self._gemini_key = api_key
+                client = self._gemini_client
                 if not client:
                     raise ValueError("Gemini API Key missing.")
                     
@@ -327,7 +343,10 @@ Respond ONLY with valid JSON. Do not include markdown formatting or any other te
                 if not api_key:
                     raise ValueError("OpenAI API Key missing.")
                     
-                client = openai.OpenAI(api_key=api_key)
+                if not self._openai_client or self._openai_key != api_key:
+                    self._openai_client = openai.OpenAI(api_key=api_key)
+                    self._openai_key = api_key
+                client = self._openai_client
                 response = client.chat.completions.create(
                     model=model_name,
                     messages=[{"role": "user", "content": prompt}]
@@ -437,36 +456,16 @@ Output ONLY valid JSON, nothing else.
             
         mode = self.config.dictation_mode
         
-        if mode == "Code / Developer":
-            prompt = f"""
-You are an advanced Developer Dictation Editor.
-The user dictated the following raw text via Speech-to-Text:
-"{raw_text}"
-
-Instructions:
-1. Parse the syntax literally as code or technical context.
-2. Preserve exact casing where appropriate (camelCase, snake_case, PascalCase).
-3. DO NOT add periods at the end of lines if it looks like code or a command.
-4. Interpret CLI commands correctly (e.g. "git commit dash m" -> "git commit -m").
-5. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.
-
-Output ONLY the final, perfectly formatted text. No markdown formatting unless dictated.
-"""
-        else: # Prose Mode
-            prompt = f"""
-You are a professional Dictation Editor.
-The user dictated the following raw text via Speech-to-Text:
-"{raw_text}"
-
-Instructions:
-1. Remove all filler words (um, uh, like).
-2. Correct grammar and punctuation.
-3. Format spoken lists natively (e.g., "1 apples 2 bananas" -> numbered list).
-4. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.
-5. Do NOT aggressively rewrite or omit functional words (e.g., "email", "send", "write", "open"). Preserve the user's phrasing and intent. For example, if the user says "email zac at example.com", output "email zac@example.com", NOT just "zac@example.com".
-
-Output ONLY the final, perfectly formatted text. No preamble or conversational text.
-"""
+        if mode == "Prose":
+            base_prompt = self.config.dictation_prose_prompt
+        elif mode == "Code / Developer":
+            base_prompt = self.config.dictation_code_prompt
+        elif mode == "Custom":
+            base_prompt = self.config.dictation_custom_prompt
+        else:
+            base_prompt = self.config.dictation_prose_prompt
+            
+        prompt = base_prompt.replace("{raw_text}", raw_text)
             
         try:
             formatted = self._call_llm(prompt)
@@ -512,8 +511,9 @@ If it is not visible anywhere on the screen, output:
 Do not include markdown formatting or any other text.
 """
         try:
+            model_name = self.config.llm_model if self.config else "gemini-3.1-flash-lite"
             response = self.client.models.generate_content(
-                model=self.model,
+                model=model_name,
                 contents=[prompt, screenshot],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -680,6 +680,20 @@ Do not include markdown formatting or any other text.
                         if success:
                             # Play a success chime
                             sound_fx.play_sound("deactivation")
+                            
+                            # Show Dynamic Island notification with Undo
+                            overlay = getattr(self.app_state, 'overlay', None) if self.app_state else None
+                            if overlay:
+                                def make_undo(o=orig):
+                                    def undo():
+                                        dict_map = self.config.custom_dictionary
+                                        if o in dict_map:
+                                            del dict_map[o]
+                                            self.config.custom_dictionary = dict_map
+                                            self.config.save()
+                                            logger.info(f"Undid dictionary correction: '{o}'")
+                                    return undo
+                                overlay.show_learned(orig, corr, make_undo())
                             
                             if self.app_state:
                                 self.app_state.status = f"Learned: {corr}"

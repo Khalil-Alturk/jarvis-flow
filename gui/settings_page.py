@@ -84,6 +84,15 @@ class SettingsPage(ctk.CTkFrame):
         self.entry_wake.insert(0, self.config.wake_word)
         self.entry_wake.grid(row=0, column=1, padx=20, pady=10, sticky="w")
 
+        self.var_ear_enabled = ctk.BooleanVar(value=self.config.ear_enabled)
+        chk_ear = ctk.CTkCheckBox(tab, text="Enable Ear Listener (Wake Word)", variable=self.var_ear_enabled)
+        chk_ear.grid(row=1, column=0, columnspan=2, padx=20, pady=10, sticky="w")
+
+        ctk.CTkLabel(tab, text="System Prompt:").grid(row=2, column=0, padx=20, pady=(10,0), sticky="w")
+        self.txt_system_prompt = ctk.CTkTextbox(tab, width=500, height=200)
+        self.txt_system_prompt.insert("1.0", self.config.system_prompt)
+        self.txt_system_prompt.grid(row=3, column=0, columnspan=2, padx=20, pady=10, sticky="w")
+
     def _build_llm_tab(self):
         """
         Constructs the LLM (Brain) configuration tab.
@@ -186,8 +195,17 @@ class SettingsPage(ctk.CTkFrame):
         chk_smart.grid(row=5, column=0, padx=20, pady=10, sticky="w")
         
         self.var_dict_mode = ctk.StringVar(value=self.config.dictation_mode)
-        self.opt_dict_mode = ctk.CTkOptionMenu(tab, values=["Prose", "Code / Developer"], variable=self.var_dict_mode)
+        self.opt_dict_mode = ctk.CTkOptionMenu(tab, values=["Prose", "Code / Developer", "Custom"], variable=self.var_dict_mode, command=self._on_dictation_mode_change)
         self.opt_dict_mode.grid(row=5, column=1, padx=20, pady=10, sticky="w")
+        
+        self.lbl_dict_prompt = ctk.CTkLabel(tab, text="System Prompt:")
+        self.lbl_dict_prompt.grid(row=6, column=0, padx=20, pady=(10, 0), sticky="w")
+        
+        self.txt_dict_prompt = ctk.CTkTextbox(tab, height=120)
+        self.txt_dict_prompt.grid(row=7, column=0, columnspan=2, padx=20, pady=(0, 10), sticky="ew")
+        
+        self._last_dict_mode = self.config.dictation_mode
+        self._load_dictation_prompt(self._last_dict_mode)
         
         self._toggle_stt_fields(self.stt_mode_var.get())
         
@@ -201,6 +219,27 @@ class SettingsPage(ctk.CTkFrame):
                     v.set(False)
         elif lang != "Auto-detect" and self.lang_vars[lang].get():
             self.lang_vars["Auto-detect"].set(False)
+
+    def _load_dictation_prompt(self, mode: str):
+        self.txt_dict_prompt.delete("1.0", "end")
+        if mode == "Prose":
+            self.txt_dict_prompt.insert("1.0", self.config.dictation_prose_prompt)
+        elif mode == "Code / Developer":
+            self.txt_dict_prompt.insert("1.0", self.config.dictation_code_prompt)
+        elif mode == "Custom":
+            self.txt_dict_prompt.insert("1.0", self.config.dictation_custom_prompt)
+
+    def _on_dictation_mode_change(self, new_mode: str):
+        text = self.txt_dict_prompt.get("1.0", "end-1c")
+        if self._last_dict_mode == "Prose":
+            self.config.dictation_prose_prompt = text
+        elif self._last_dict_mode == "Code / Developer":
+            self.config.dictation_code_prompt = text
+        elif self._last_dict_mode == "Custom":
+            self.config.dictation_custom_prompt = text
+            
+        self._last_dict_mode = new_mode
+        self._load_dictation_prompt(new_mode)
 
     def _toggle_stt_fields(self, mode: str):
         """
@@ -233,6 +272,8 @@ class SettingsPage(ctk.CTkFrame):
         
         # General Settings
         self.config.wake_word = self.entry_wake.get()
+        self.config.ear_enabled = self.var_ear_enabled.get()
+        self.config.system_prompt = self.txt_system_prompt.get("1.0", "end-1c")
         
         # LLM Settings
         self.config.llm_provider = self.provider_var.get()
@@ -248,6 +289,14 @@ class SettingsPage(ctk.CTkFrame):
         # Smart Dictation settings
         self.config.smart_dictation_enabled = self.var_smart_dict.get()
         self.config.dictation_mode = self.var_dict_mode.get()
+        
+        text = self.txt_dict_prompt.get("1.0", "end-1c")
+        if self.config.dictation_mode == "Prose":
+            self.config.dictation_prose_prompt = text
+        elif self.config.dictation_mode == "Code / Developer":
+            self.config.dictation_code_prompt = text
+        elif self.config.dictation_mode == "Custom":
+            self.config.dictation_custom_prompt = text
         self.config.auto_dictionary_learning = self.var_auto_dict.get()
         
         # Languages settings

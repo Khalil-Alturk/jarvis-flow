@@ -104,6 +104,14 @@ def main():
     
     # Initialize and execute GUI main loop (must run on the main thread)
     app = App(app_state, scenario_manager, config)
+    
+    def on_closing():
+        logger.info("Initiating graceful shutdown...")
+        import os
+        app.destroy()
+        os._exit(0)
+        
+    app.protocol("WM_DELETE_WINDOW", on_closing)
     app.mainloop()
 
 if __name__ == "__main__":

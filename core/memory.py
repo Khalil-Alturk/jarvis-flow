@@ -80,4 +80,3 @@ class Memory:
         self.config.save()
         logger.info(f"Learned mapping '{original}' -> '{corrected}' added to dictionary.")
         return True
-        return False

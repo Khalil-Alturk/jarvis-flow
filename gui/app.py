@@ -11,6 +11,7 @@ from gui.dashboard import DashboardPage
 from gui.scenarios_page import ScenariosPage
 from gui.history_page import HistoryPage
 from gui.settings_page import SettingsPage
+from gui.overlay import DynamicIsland
 
 # Configure global CustomTkinter appearance settings
 ctk.set_appearance_mode("Dark")
@@ -86,6 +87,10 @@ class App(ctk.CTk):
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
             
+        # Initialize the floating Dynamic Island overlay (above taskbar)
+        self.overlay = DynamicIsland(self)
+        self.app_state.overlay = self.overlay
+        
         # Select initial page
         self.select_page("Dashboard")
         

@@ -37,6 +37,12 @@ class WhisperEngine:
         self.current_model_name = None
         self.is_loading = False
         
+        # Cache API clients to avoid SSL handshake overhead
+        self._openai_client = None
+        self._openai_key = None
+        self._deepgram_client = None
+        self._deepgram_key = None
+        
         # Subscribe to reload engine resources when settings edit
         self.config.subscribe(self._on_config_change)
         self.reload_model()
@@ -113,6 +119,19 @@ class WhisperEngine:
             logger.warning("Local Whisper model is currently loading, cannot transcribe yet.")
             return ""
 
+        # Validate minimum duration to avoid OpenAI 400 Bad Request
+        import wave
+        try:
+            with wave.open(filepath, 'r') as wav_f:
+                frames = wav_f.getnframes()
+                rate = wav_f.getframerate()
+                duration = frames / float(rate)
+                if duration < 0.1:
+                    logger.warning(f"Audio file is too short ({duration:.2f}s). Minimum is 0.1s. Skipping API call.")
+                    return ""
+        except Exception as e:
+            logger.warning(f"Failed to check audio duration for {filepath}: {e}")
+
         mode = self.config.whisper_mode
         
         # 1. API TRANSCRIPTION (OPENAI WHISPER)
@@ -123,7 +142,11 @@ class WhisperEngine:
                 logger.error("OpenAI API key missing for Whisper.")
                 return ""
                 
-            client = openai.OpenAI(api_key=api_key)
+            if not self._openai_client or self._openai_key != api_key:
+                self._openai_client = openai.OpenAI(api_key=api_key)
+                self._openai_key = api_key
+            client = self._openai_client
+
             try:
                 with open(filepath, "rb") as audio_file:
                     kwargs = {"model": "whisper-1"}
@@ -148,8 +171,12 @@ class WhisperEngine:
                 logger.error("Deepgram API key missing.")
                 return ""
                 
+            if not self._deepgram_client or self._deepgram_key != api_key:
+                self._deepgram_client = DeepgramClient(api_key=api_key)
+                self._deepgram_key = api_key
+            deepgram = self._deepgram_client
+
             try:
-                deepgram = DeepgramClient(api_key=api_key)
                 with open(filepath, "rb") as audio_file:
                     buffer_data = audio_file.read()
 

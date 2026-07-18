@@ -225,14 +225,8 @@ class Hands:
             
             # Otherwise, boot up browser program with URL directly
             logger.info(f"Launching browser with URL: {url}")
-            if "chrome" in target:
-                os.system(f'start chrome "{url}"')
-            elif "brave" in target:
-                os.system(f'start brave "{url}"')
-            elif "edge" in target:
-                os.system(f'start msedge "{url}"')
-            else:
-                webbrowser.open(url)
+            import webbrowser
+            webbrowser.open(url)
             return True
             
         # 1. Bring window to front if application is already running

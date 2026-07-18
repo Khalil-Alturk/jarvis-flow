@@ -105,6 +105,9 @@ class WhisperFlow:
         """
         if self.app_state:
             self.app_state.status = "Failed"
+        overlay = getattr(self.app_state, 'overlay', None) if self.app_state else None
+        if overlay:
+            overlay.show_failed()
         sound_fx.play_sound("failed")
         cursor_fx.set_cursor_failed()
         time.sleep(1.5)
@@ -126,6 +129,9 @@ class WhisperFlow:
             # Play an activation sound to signal recording start
             sound_fx.play_sound("activation")
             cursor_fx.set_cursor_listening()
+            overlay = getattr(self.app_state, 'overlay', None) if self.app_state else None
+            if overlay:
+                overlay.show_listening()
             
             # Clear old audio chunks
             while not self.audio_queue.empty():
@@ -152,6 +158,9 @@ class WhisperFlow:
         # Play a deactivation sound
         sound_fx.play_sound("deactivation")
         cursor_fx.set_cursor_transcribing()
+        overlay = getattr(self.app_state, 'overlay', None) if self.app_state else None
+        if overlay:
+            overlay.show_transcribing()
         
         try:
             if hasattr(self, 'stream') and self.stream:
@@ -167,8 +176,19 @@ class WhisperFlow:
                 # Concatenate PCM arrays
                 recording = np.concatenate(audio_data, axis=0)
                 
+                duration = len(recording) / self.samplerate
+                if duration < 0.1:
+                    logger.info(f"Recording too short ({duration:.2f}s). Ignoring to prevent API errors.")
+                    cursor_fx.restore_cursor()
+                    if overlay:
+                        overlay.show_done()
+                    if self.app_state:
+                        self.app_state.status = "Idle"
+                    return
+                
                 # Write to temp file
-                temp_file = "temp_dictation.wav"
+                import tempfile
+                temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
                 sf.write(temp_file, recording, self.samplerate)
                 
                 # Transcribe in background thread to avoid locking GUI
@@ -240,6 +260,12 @@ class WhisperFlow:
             if not raw_text or not raw_text.strip():
                 return
 
+            # Filter out common Whisper model hallucinations on silence
+            hallucinations = ["you", "you.", "thank you.", "thank you", "i.", "i", "yeah.", "yeah"]
+            if raw_text.strip().lower() in hallucinations:
+                logger.info(f"Filtered out likely silence hallucination: '{raw_text}'")
+                return
+
             # 1. Evaluate voice expansions (snippets)
             text = self._apply_snippets(raw_text)
             
@@ -262,23 +288,19 @@ class WhisperFlow:
                 # Simulate OS Paste key stroke
                 time.sleep(0.15)
                 # Dismiss any active Alt KeyTips menu activated by releasing the Ctrl+Alt hotkey,
-                # targeting only Windows 11 Notepad's RichEditD2D class to avoid side-effects on other apps.
-                if self.brain:
-                    try:
-                        import comtypes
-                        comtypes.CoInitialize()
-                        _, focused_el = self.brain._get_focused_element_info()
-                        if focused_el and focused_el.CurrentClassName.startswith("RichEditD2D"):
-                            logger.info("UIA: Windows 11 Notepad edit control detected. Dismissing KeyTips menu.")
-                            pyautogui.press('esc')
-                            time.sleep(0.05)
-                    except Exception as e:
-                        logger.debug(f"Failed to check focused element class: {e}")
-                    finally:
-                        try:
-                            comtypes.CoUninitialize()
-                        except:
-                            pass
+                # targeting only Windows 11 Notepad to avoid side-effects on other apps.
+                try:
+                    import ctypes
+                    hwnd = ctypes.windll.user32.GetForegroundWindow()
+                    buf_len = 256
+                    buf = ctypes.create_unicode_buffer(buf_len)
+                    ctypes.windll.user32.GetClassNameW(hwnd, buf, buf_len)
+                    if buf.value == "Notepad":
+                        logger.info("Win32: Notepad window detected. Dismissing KeyTips menu.")
+                        pyautogui.press('esc')
+                        time.sleep(0.05)
+                except Exception as e:
+                    logger.debug(f"Failed to check foreground window class: {e}")
                 pyautogui.hotkey('ctrl', 'v')
                 
                 # Trigger Windows UI Automation correction monitoring
@@ -299,6 +321,9 @@ class WhisperFlow:
             
             if success:
                 cursor_fx.restore_cursor()
+                overlay = getattr(self.app_state, 'overlay', None) if self.app_state else None
+                if overlay:
+                    overlay.show_done()
                 if self.app_state:
                     self.app_state.status = "Idle"
             else:

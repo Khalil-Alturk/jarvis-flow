@@ -1,6 +1,5 @@
 openwakeword
 SpeechRecognition
-openai-whisper
 soundfile
 pywinauto
 pyautogui

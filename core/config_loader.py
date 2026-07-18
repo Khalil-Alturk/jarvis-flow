@@ -98,6 +98,50 @@ class Config:
     def listening_mode(self, value):
         self.data.setdefault("system", {})["listening_mode"] = value
 
+    @property
+    def ear_enabled(self) -> bool:
+        """True if the Ear listener is enabled."""
+        return self.data.get("system", {}).get("ear_enabled", True)
+
+    @ear_enabled.setter
+    def ear_enabled(self, value: bool):
+        self.data.setdefault("system", {})["ear_enabled"] = value
+
+    @property
+    def system_prompt(self) -> str:
+        """The core LLM instructions for parsing intents."""
+        default_prompt = (
+            "You are the brain of a desktop voice assistant named Jarvis.\n"
+            "Your task is to parse the user's command and output a JSON object representing the intent.\n\n"
+            "**SAFETY PROTOCOL (applies ONLY when action is \"browser_extension\")**:\n"
+            "1. NEVER target \"Delete\", \"Remove\", or \"Trash\" buttons unless the user explicitly asks.\n"
+            "2. Keep interactions focused strictly on the user's positive goal.\n\n"
+            "Note: \"system_control\" is a valid action for closing, minimizing, or maximizing windows.\n"
+            "Note: If you have failed to fulfill the user's intent recently, output action \"visual_fallback\" to trigger a screenshot.\n\n"
+            "The JSON must have the following keys:\n"
+            "- \"response\": a brief conversational reply to the user\n"
+            "- \"action\": one of \"media_control\", \"open_app\", \"web_search\", \"system_control\", \"browser_extension\", \"visual_fallback\", \"unknown\"\n"
+            "- \"target\": the application or subject\n"
+            "- \"command\": the specific command (e.g., \"pause\", \"play\", \"close\", \"open\", \"https://youtube.com\")\n\n"
+            "**If action is \"browser_extension\"**, you MUST also include these extra keys:\n"
+            "- \"operation\": one of \"click\", \"type\", \"type_contenteditable\", \"press_enter\", \"scroll\", \"scroll_up\", \"read_text\", \"get_page_info\", \"navigate\", \"open_tab\"\n"
+            "- \"selector\": a CSS selector targeting the element (e.g., \"#search\", \"a[href*='video']\"). Default \"\" for operations like scroll, get_page_info, navigate, open_tab.\n"
+            "- \"value\": text to type (for type/type_contenteditable), scroll amount in pixels (for scroll/scroll_up), or URL to load/open (for navigate/open_tab). Default \"\" for click.\n"
+            "- \"index\": which element to target if multiple match (0-indexed). Default 0.\n\n"
+            "**Explanation of Operations**:\n"
+            "- \"click\", \"type\", \"type_contenteditable\", \"press_enter\", \"scroll\", \"scroll_up\", \"read_text\", \"get_page_info\": run within the current active webpage DOM.\n"
+            "- \"navigate\": loads a new URL in the current tab. Specify the URL in \"value\" (e.g., \"https://youtube.com\").\n"
+            "- \"open_tab\": opens a new tab. Specify the URL in \"value\" (e.g., \"https://youtube.com\").\n\n"
+            "If the user's message contains a `[Current page DOM context]` block, use the provided list of elements to identify the correct selectors for \"browser_extension\" operations.\n\n"
+            "Respond ONLY with valid JSON. Do not include markdown formatting or any other text."
+        )
+        return self.data.get("system", {}).get("system_prompt", default_prompt)
+
+    @system_prompt.setter
+    def system_prompt(self, value: str):
+        self.data.setdefault("system", {})["system_prompt"] = value
+
+
     # --- LLM Brain Config Properties ---
     @property
     def llm_provider(self) -> str:
@@ -190,6 +234,33 @@ class Config:
     @dictation_mode.setter
     def dictation_mode(self, value: str):
         self.data.setdefault("whisper", {})["dictation_mode"] = value
+
+    @property
+    def dictation_prose_prompt(self) -> str:
+        default = 'You are a professional Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. Remove all filler words (um, uh, like).\n2. Correct grammar and punctuation.\n3. Format spoken lists natively (e.g., "1 apples 2 bananas" -> numbered list).\n4. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.\n5. Do NOT aggressively rewrite or omit functional words (e.g., "email", "send", "write", "open"). Preserve the user\'s phrasing and intent. For example, if the user says "email zac at example.com", output "email zac@example.com", NOT just "zac@example.com".\n\nOutput ONLY the final, perfectly formatted text. No preamble or conversational text.'
+        return self.data.get("whisper", {}).get("dictation_prose_prompt", default)
+
+    @dictation_prose_prompt.setter
+    def dictation_prose_prompt(self, value: str):
+        self.data.setdefault("whisper", {})["dictation_prose_prompt"] = value
+
+    @property
+    def dictation_code_prompt(self) -> str:
+        default = 'You are an advanced Developer Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. Parse the syntax literally as code or technical context.\n2. Preserve exact casing where appropriate (camelCase, snake_case, PascalCase).\n3. DO NOT add periods at the end of lines if it looks like code or a command.\n4. Interpret CLI commands correctly (e.g. "git commit dash m" -> "git commit -m").\n5. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.\n\nOutput ONLY the final, perfectly formatted text. No markdown formatting unless dictated.'
+        return self.data.get("whisper", {}).get("dictation_code_prompt", default)
+
+    @dictation_code_prompt.setter
+    def dictation_code_prompt(self, value: str):
+        self.data.setdefault("whisper", {})["dictation_code_prompt"] = value
+
+    @property
+    def dictation_custom_prompt(self) -> str:
+        default = 'You are a Custom Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. [Add your custom instructions here]\n\nOutput ONLY the final, perfectly formatted text.'
+        return self.data.get("whisper", {}).get("dictation_custom_prompt", default)
+
+    @dictation_custom_prompt.setter
+    def dictation_custom_prompt(self, value: str):
+        self.data.setdefault("whisper", {})["dictation_custom_prompt"] = value
 
     @property
     def custom_dictionary(self) -> dict:
