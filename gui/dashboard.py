@@ -36,7 +36,7 @@ class DashboardPage(ctk.CTkFrame):
         title.grid(row=0, column=0, padx=30, pady=(30, 20), sticky="w")
         
         # --- Operational Status Card ---
-        self.status_frame = ctk.CTkFrame(self, fg_color="#27272A", corner_radius=12)
+        self.status_frame = ctk.CTkFrame(self, fg_color="#2A2A35", corner_radius=12)
         self.status_frame.grid(row=1, column=0, padx=30, pady=10, sticky="ew")
         self.status_frame.grid_columnconfigure(1, weight=1)
         
@@ -45,7 +45,7 @@ class DashboardPage(ctk.CTkFrame):
         self.lbl_status.grid(row=0, column=1, padx=20, pady=20, sticky="e")
         
         # --- Automation Activity Card ---
-        self.cmd_frame = ctk.CTkFrame(self, fg_color="#27272A", corner_radius=12)
+        self.cmd_frame = ctk.CTkFrame(self, fg_color="#2A2A35", corner_radius=12)
         self.cmd_frame.grid(row=2, column=0, padx=30, pady=10, sticky="ew")
         self.cmd_frame.grid_columnconfigure(1, weight=1)
         
@@ -87,17 +87,17 @@ class DashboardPage(ctk.CTkFrame):
         
         # Style controls based on pause state
         if self.app_state.is_paused:
-            self.btn_toggle_pause.configure(text="Resume Jarvis", fg_color="red")
-            self.lbl_status.configure(text_color="red")
+            self.btn_toggle_pause.configure(text="Resume Jarvis", fg_color="#F43F5E", hover_color="#E11D48")
+            self.lbl_status.configure(text_color="#F43F5E")
         else:
-            self.btn_toggle_pause.configure(text="Pause Jarvis", fg_color=["#3B8ED0", "#1F6AA5"])
+            self.btn_toggle_pause.configure(text="Pause Jarvis", fg_color=["#7C3AED", "#6D28D9"], hover_color=["#6D28D9", "#5B21B6"])
             
             # Recolor status text dynamically based on what background services report
             if "Listening" in self.app_state.status:
-                self.lbl_status.configure(text_color="green")
+                self.lbl_status.configure(text_color="#10B981") # emerald-500
             elif "Processing" in self.app_state.status or "Smart" in self.app_state.status:
-                self.lbl_status.configure(text_color="orange")
+                self.lbl_status.configure(text_color="#F59E0B") # amber-500
             elif "Learned" in self.app_state.status:
-                self.lbl_status.configure(text_color="cyan")
+                self.lbl_status.configure(text_color="#06B6D4") # cyan-500
             else:
-                self.lbl_status.configure(text_color=["gray10", "gray90"])
+                self.lbl_status.configure(text_color=["#E4E4E7", "#D4D4D8"])

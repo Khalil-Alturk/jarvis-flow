@@ -47,8 +47,15 @@ def run_backend(app_state, scenario_manager, config):
     
     # Initialize Core Modules
     memory = Memory(config=config)
-    hands = Hands()
+    
+    from core.timer_manager import TimerManager
+    timer_manager = TimerManager(app_state=app_state)
+    
+    hands = Hands(timer_manager=timer_manager)
     mouth = Mouth()
+    
+    # Pass mouth reference to timer_manager for spoken expiry alerts
+    timer_manager.mouth = mouth
     
     # Initialize the LLM intent processing engine
     brain = Brain(

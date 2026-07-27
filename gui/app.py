@@ -45,7 +45,7 @@ class App(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         
         # --- Sidebar Navigation Frame ---
-        self.sidebar_frame = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color="#0F0F11")
+        self.sidebar_frame = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color="#111115")
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
         self.sidebar_frame.grid_rowconfigure(5, weight=1)
         
@@ -56,20 +56,20 @@ class App(ctk.CTk):
         # Sidebar page routing buttons
         btn_font = ctk.CTkFont(family="Inter", size=14, weight="bold")
         
-        self.btn_dashboard = ctk.CTkButton(self.sidebar_frame, text="Dashboard", font=btn_font, anchor="w", fg_color="transparent", hover_color="#27272A", height=40, command=lambda: self.select_page("Dashboard"))
+        self.btn_dashboard = ctk.CTkButton(self.sidebar_frame, text="Dashboard", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Dashboard"))
         self.btn_dashboard.grid(row=1, column=0, padx=15, pady=5, sticky="ew")
         
-        self.btn_scenarios = ctk.CTkButton(self.sidebar_frame, text="Scenarios", font=btn_font, anchor="w", fg_color="transparent", hover_color="#27272A", height=40, command=lambda: self.select_page("Scenarios"))
+        self.btn_scenarios = ctk.CTkButton(self.sidebar_frame, text="Scenarios", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Scenarios"))
         self.btn_scenarios.grid(row=2, column=0, padx=15, pady=5, sticky="ew")
         
-        self.btn_history = ctk.CTkButton(self.sidebar_frame, text="History", font=btn_font, anchor="w", fg_color="transparent", hover_color="#27272A", height=40, command=lambda: self.select_page("History"))
+        self.btn_history = ctk.CTkButton(self.sidebar_frame, text="History", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("History"))
         self.btn_history.grid(row=3, column=0, padx=15, pady=5, sticky="ew")
         
-        self.btn_settings = ctk.CTkButton(self.sidebar_frame, text="Settings", font=btn_font, anchor="w", fg_color="transparent", hover_color="#27272A", height=40, command=lambda: self.select_page("Settings"))
+        self.btn_settings = ctk.CTkButton(self.sidebar_frame, text="Settings", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Settings"))
         self.btn_settings.grid(row=4, column=0, padx=15, pady=5, sticky="ew")
         
         # --- Main Content Frame ---
-        self.main_frame = ctk.CTkFrame(self, corner_radius=0, fg_color="#18181B")
+        self.main_frame = ctk.CTkFrame(self, corner_radius=0, fg_color="#1E1E24")
         self.main_frame.grid(row=0, column=1, sticky="nsew")
         self.main_frame.grid_rowconfigure(0, weight=1)
         self.main_frame.grid_columnconfigure(0, weight=1)
@@ -103,7 +103,7 @@ class App(ctk.CTk):
             page_name (str): Key matching targeted page frame.
         """
         # Recolor buttons to indicate the selected page
-        selected_color = "#3B8ED0"
+        selected_color = "#7C3AED"
         self.btn_dashboard.configure(fg_color=selected_color if page_name == "Dashboard" else "transparent")
         self.btn_scenarios.configure(fg_color=selected_color if page_name == "Scenarios" else "transparent")
         self.btn_history.configure(fg_color=selected_color if page_name == "History" else "transparent")

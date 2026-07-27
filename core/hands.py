@@ -21,10 +21,14 @@ class Hands:
     and coordinates actions with the browser helper bridge.
     """
     
-    def __init__(self):
+    def __init__(self, timer_manager=None):
         """
         Initializes the Hands automation controller.
+        
+        Parameters:
+            timer_manager (TimerManager): Optional timer manager for background timers/alarms.
         """
+        self.timer_manager = timer_manager
         logger.info("Hands initialized. Ready for OS automation.")
 
     def execute_intent(self, intent: dict) -> bool:
@@ -53,6 +57,10 @@ class Hands:
             send_browser_action(intent)
             return True
             
+        # Timers and Alarms
+        if action in ["timer", "alarm"]:
+            return self._handle_timer(intent)
+            
         # Native media key commands
         if action == "media_control":
             return self._handle_media_control(intent)
@@ -65,6 +73,40 @@ class Hands:
         else:
             logger.warning(f"Unknown intent action: {action}")
             return False
+
+    def _handle_timer(self, intent: dict) -> bool:
+        """
+        Handles timer and alarm actions by invoking the native Windows Clock application
+        (ms-clock:timer or ms-clock:alarm) and tracking background expiry alerts for state awareness.
+        """
+        action = intent.get("action")
+        command = intent.get("command", "start").lower()
+        target = intent.get("target", "")
+        is_alarm = (action == "alarm" or command == "alarm")
+        
+        # 1. Launch native Windows Clock / Alarms app protocol
+        protocol = "ms-clock:alarm" if is_alarm else "ms-clock:timer"
+        try:
+            logger.info(f"Opening native Windows Clock app via protocol URI: {protocol}")
+            os.system(f"start {protocol}")
+        except Exception as win_err:
+            logger.warning(f"Failed to launch native Windows Clock app: {win_err}")
+
+        # 2. Track background status in timer_manager so Jarvis stays aware of timers
+        if self.timer_manager:
+            if command in ["start", "set", "create", "alarm"]:
+                try:
+                    duration = float(intent.get("duration", 0))
+                    if duration > 0:
+                        self.timer_manager.start_timer(duration=duration, label=target, is_alarm=is_alarm)
+                except Exception as e:
+                    logger.error(f"Failed to start background timer tracking: {e}")
+            elif command in ["cancel", "stop", "delete"]:
+                self.timer_manager.cancel_timer(target)
+            elif command in ["list", "show", "check"]:
+                self.timer_manager.list_timers()
+
+        return True
             
     def _handle_media_control(self, intent: dict) -> bool:
         """
@@ -249,6 +291,9 @@ class Hands:
             return True
         elif "edge" in target:
             os.system("start msedge")
+            return True
+        elif "clock" in target or "timer" in target or "alarm" in target:
+            os.system("start ms-clock:")
             return True
         else:
             logger.warning(f"No native launching instructions for app: {target}")

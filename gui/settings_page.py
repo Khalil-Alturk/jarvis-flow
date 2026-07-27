@@ -9,9 +9,61 @@ rendering the custom dictionary lists and key values automatically in real-time.
 
 import customtkinter as ctk
 import logging
+import sys
+import os
 from core.config_loader import Config
 
 logger = logging.getLogger(__name__)
+
+def is_windows() -> bool:
+    return sys.platform == "win32"
+
+def get_startup_status() -> bool:
+    if not is_windows():
+        return False
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
+        try:
+            val, _ = winreg.QueryValueEx(key, "JarvisFlow")
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            winreg.CloseKey(key)
+    except Exception:
+        return False
+
+def set_startup_status(enabled: bool) -> bool:
+    if not is_windows():
+        return False
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE)
+        try:
+            if enabled:
+                if getattr(sys, 'frozen', False):
+                    cmd = f'"{sys.executable}"'
+                else:
+                    main_py = os.path.abspath(sys.argv[0])
+                    python_exe = sys.executable.replace("python.exe", "pythonw.exe")
+                    cmd = f'"{python_exe}" "{main_py}"'
+                winreg.SetValueEx(key, "JarvisFlow", 0, winreg.REG_SZ, cmd)
+                logger.info(f"Startup registry key set to: {cmd}")
+            else:
+                try:
+                    winreg.DeleteValue(key, "JarvisFlow")
+                    logger.info("Startup registry key deleted.")
+                except FileNotFoundError:
+                    pass
+            return True
+        finally:
+            winreg.CloseKey(key)
+    except Exception as e:
+        logger.error(f"Failed to edit startup registry: {e}")
+        return False
 
 # Dropdown helper options
 LLM_MODELS = {
@@ -88,10 +140,14 @@ class SettingsPage(ctk.CTkFrame):
         chk_ear = ctk.CTkCheckBox(tab, text="Enable Ear Listener (Wake Word)", variable=self.var_ear_enabled)
         chk_ear.grid(row=1, column=0, columnspan=2, padx=20, pady=10, sticky="w")
 
-        ctk.CTkLabel(tab, text="System Prompt:").grid(row=2, column=0, padx=20, pady=(10,0), sticky="w")
+        self.var_startup = ctk.BooleanVar(value=get_startup_status())
+        chk_startup = ctk.CTkCheckBox(tab, text="Launch Jarvis Flow on Windows Startup", variable=self.var_startup)
+        chk_startup.grid(row=2, column=0, columnspan=2, padx=20, pady=10, sticky="w")
+
+        ctk.CTkLabel(tab, text="System Prompt:").grid(row=3, column=0, padx=20, pady=(10,0), sticky="w")
         self.txt_system_prompt = ctk.CTkTextbox(tab, width=500, height=200)
         self.txt_system_prompt.insert("1.0", self.config.system_prompt)
-        self.txt_system_prompt.grid(row=3, column=0, columnspan=2, padx=20, pady=10, sticky="w")
+        self.txt_system_prompt.grid(row=4, column=0, columnspan=2, padx=20, pady=10, sticky="w")
 
     def _build_llm_tab(self):
         """
@@ -274,6 +330,9 @@ class SettingsPage(ctk.CTkFrame):
         self.config.wake_word = self.entry_wake.get()
         self.config.ear_enabled = self.var_ear_enabled.get()
         self.config.system_prompt = self.txt_system_prompt.get("1.0", "end-1c")
+        
+        # Windows Startup Setting
+        set_startup_status(self.var_startup.get())
         
         # LLM Settings
         self.config.llm_provider = self.provider_var.get()

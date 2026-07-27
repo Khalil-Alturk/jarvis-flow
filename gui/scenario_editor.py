@@ -44,12 +44,13 @@ class ScenarioEditor(ctk.CTkToplevel):
         self.steps = list(self.scenario.get("steps", []))
         
         self.title("Edit Scenario" if not self.is_new else "New Scenario")
-        self.geometry("600x700")
+        self.geometry("650x750")
+        self.configure(fg_color="#1E1E24")
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         
         # --- Metadata Text Inputs ---
-        info_frame = ctk.CTkFrame(self, fg_color="#27272A", corner_radius=12)
+        info_frame = ctk.CTkFrame(self, fg_color="#2A2A35", corner_radius=12)
         info_frame.grid(row=0, column=0, padx=20, pady=20, sticky="ew")
         info_frame.grid_columnconfigure(1, weight=1)
         
@@ -102,7 +103,7 @@ class ScenarioEditor(ctk.CTkToplevel):
         self.step_widgets.clear()
         
         for i, step in enumerate(self.steps):
-            frame = ctk.CTkFrame(self.scroll_frame, fg_color="#27272A", corner_radius=8)
+            frame = ctk.CTkFrame(self.scroll_frame, fg_color="#2A2A35", corner_radius=8)
             frame.grid(row=i, column=0, pady=5, sticky="ew")
             frame.grid_columnconfigure(2, weight=1)
             
@@ -132,42 +133,50 @@ class ScenarioEditor(ctk.CTkToplevel):
             
             # DYNAMIC INPUT DISPATCH
             if step_type == "speak":
-                entry = ctk.CTkEntry(param_frame, placeholder_text="Text to speak")
+                ctk.CTkLabel(param_frame, text="Speech Output (Jarvis will say this):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. Welcome back, master.", height=32)
                 entry.insert(0, step.get("text", ""))
                 entry.pack(fill="x")
                 widgets["text"] = entry
             elif step_type == "wait":
-                entry = ctk.CTkEntry(param_frame, placeholder_text="Seconds (e.g. 2.5)")
+                ctk.CTkLabel(param_frame, text="Pause Duration (Seconds to wait):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. 1.5", height=32)
                 entry.insert(0, str(step.get("seconds", "1.0")))
                 entry.pack(fill="x")
                 widgets["seconds"] = entry
             elif step_type == "open_app":
-                entry = ctk.CTkEntry(param_frame, placeholder_text="App name (e.g. notepad)")
+                ctk.CTkLabel(param_frame, text="Open App (Natively on Windows):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. notepad or chrome", height=32)
                 entry.insert(0, step.get("target", ""))
                 entry.pack(fill="x")
                 widgets["target"] = entry
             elif step_type in ["navigate", "open_tab"]:
-                entry = ctk.CTkEntry(param_frame, placeholder_text="URL (e.g. youtube.com)")
+                ctk.CTkLabel(param_frame, text="Navigate/Open Tab (Enter URL):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. https://google.com", height=32)
                 entry.insert(0, step.get("url", ""))
                 entry.pack(fill="x")
                 widgets["url"] = entry
             elif step_type == "click":
-                entry = ctk.CTkEntry(param_frame, placeholder_text="CSS Selector")
+                ctk.CTkLabel(param_frame, text="Browser Click Target (CSS Selector):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. button.submit or #search-bar", height=32)
                 entry.insert(0, step.get("selector", ""))
                 entry.pack(fill="x")
                 widgets["selector"] = entry
             elif step_type == "type":
-                entry1 = ctk.CTkEntry(param_frame, placeholder_text="CSS Selector")
+                ctk.CTkLabel(param_frame, text="Browser Input Target (CSS Selector):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry1 = ctk.CTkEntry(param_frame, placeholder_text="CSS Selector (e.g. input#q)", height=32)
                 entry1.insert(0, step.get("selector", ""))
                 entry1.pack(fill="x", pady=(0, 5))
-                entry2 = ctk.CTkEntry(param_frame, placeholder_text="Text to type")
+                ctk.CTkLabel(param_frame, text="Text to Type:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
+                entry2 = ctk.CTkEntry(param_frame, placeholder_text="e.g. Hello world", height=32)
                 entry2.insert(0, step.get("text", ""))
                 entry2.pack(fill="x")
                 widgets["selector"] = entry1
                 widgets["text"] = entry2
             elif step_type == "media_control":
+                ctk.CTkLabel(param_frame, text="Media Action:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
                 cmd_var = ctk.StringVar(value=step.get("command", "pause"))
-                opt_cmd = ctk.CTkOptionMenu(param_frame, values=["play", "pause", "toggle", "next", "previous", "volume up", "volume down", "mute"], variable=cmd_var)
+                opt_cmd = ctk.CTkOptionMenu(param_frame, values=["play", "pause", "toggle", "next", "previous", "volume up", "volume down", "mute"], variable=cmd_var, height=32)
                 opt_cmd.pack(fill="x")
                 widgets["command"] = opt_cmd
                 

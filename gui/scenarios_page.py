@@ -62,7 +62,7 @@ class ScenariosPage(ctk.CTkFrame):
             
         # Draw each scenario card block
         for i, scenario in enumerate(scenarios):
-            frame = ctk.CTkFrame(self.scrollable_frame, fg_color="#27272A", corner_radius=12)
+            frame = ctk.CTkFrame(self.scrollable_frame, fg_color="#2A2A35", corner_radius=12)
             frame.grid(row=i, column=0, pady=8, padx=10, sticky="ew")
             frame.grid_columnconfigure(1, weight=1)
             

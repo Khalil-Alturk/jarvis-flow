@@ -203,7 +203,21 @@ class Brain:
         """
         provider = self.config.llm_provider if self.config else "gemini"
         model_name = self.config.llm_model if self.config else "gemini-3.1-flash-lite"
-        system_instruction = self.config.system_prompt if self.config else ""
+        base_system_instruction = self.config.system_prompt if self.config else ""
+        
+        # --- Dynamically Inject Real-Time System Context (Date, Time, Timers) ---
+        from datetime import datetime
+        now = datetime.now()
+        datetime_str = now.strftime("%A, %B %d, %Y %I:%M:%S %p")
+        
+        timers_str = "None"
+        if hasattr(self, 'hands') and getattr(self.hands, 'timer_manager', None):
+            active_t = self.hands.timer_manager.list_timers()
+            if active_t:
+                timers_str = "; ".join(active_t)
+                
+        time_context = f"\n\n[Real-Time System Context]\n- Current Date & Time: {datetime_str}\n- Active Timers & Alarms: {timers_str}"
+        system_instruction = base_system_instruction + time_context
         
         # --- Automatic Screenshot on Consecutive Failures ---
         screenshot_data = None
@@ -254,7 +268,7 @@ class Brain:
                     logger.error("OpenAI API Key missing.")
                     return None
                 
-                messages = [{"role": "system", "content": self.system_instruction}]
+                messages = [{"role": "system", "content": system_instruction}]
                 for msg in self.conversation_history:
                     role = "assistant" if msg["role"] == "model" else "user"
                     messages.append({"role": role, "content": msg["parts"][0]["text"]})
@@ -272,7 +286,7 @@ class Brain:
                 
             elif provider == "ollama":
                 import requests
-                messages = [{"role": "system", "content": self.system_instruction}]
+                messages = [{"role": "system", "content": system_instruction}]
                 for msg in self.conversation_history:
                     role = "assistant" if msg["role"] == "model" else "user"
                     messages.append({"role": role, "content": msg["parts"][0]["text"]})
