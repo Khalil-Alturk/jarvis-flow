@@ -1,0 +1,4 @@
+-r requirements.txt
+# pytest 9.x crashes on Python 3.10 ('NodeId' object has no attribute '_str_cache').
+pytest>=8,<9
+pyinstaller>=6.0

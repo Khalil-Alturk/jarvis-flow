@@ -1,262 +1,215 @@
-"""
-Smart Jarvis - Scenario Editor Modal Window
---------------------------------------------
-This module implements the `ScenarioEditor` popup modal frame. It enables users
-to specify metadata (name, voice trigger phrase) and compile/arrange a list of
-ordered action steps (type, click, wait, open app, media command) visually,
-updating scenarios.json upon saving.
-"""
+"""Modal editor for one scenario: name, trigger phrase and an ordered list of steps."""
 
-import customtkinter as ctk
 import uuid
 
+import customtkinter as ctk
+
+from gui import theme
+
+MEDIA_COMMANDS = ["play_pause", "next", "previous", "stop", "volume_up", "volume_down", "mute"]
+LEGACY_MEDIA = {"pause": "play_pause", "play": "play_pause", "toggle": "play_pause",
+                "volume up": "volume_up", "volume down": "volume_down"}
+
+# step type -> list of (key, caption, kind, placeholder); kind is "entry", "number", "check" or "media".
+STEP_FIELDS = {
+    "speak": [("text", "Jarvis says", "entry", "e.g. Good morning")],
+    "wait": [("seconds", "Seconds to wait", "number", "e.g. 1.5")],
+    "open_app": [("target", "Application name", "entry", "e.g. notepad or chrome")],
+    "navigate": [("url", "URL (current tab)", "entry", "e.g. https://google.com")],
+    "open_tab": [("url", "URL (new tab)", "entry", "e.g. https://youtube.com")],
+    "type": [("selector", "CSS selector", "entry", "e.g. input#q"),
+             ("text", "Text to type", "entry", "e.g. hello world"),
+             ("submit", "Press Enter after typing", "check", "")],
+    "click": [("selector", "CSS selector", "entry", "e.g. button.submit")],
+    "media_control": [("command", "Media action", "media", "")],
+    "keys": [("keys", "Key combination", "entry", "e.g. ctrl+s")],
+}
+DEFAULT_STEP = {"type": "speak", "text": ""}
+
+
 class ScenarioEditor(ctk.CTkToplevel):
-    """
-    ScenarioEditor presents a modal top-level editor view to customize scenarios.
-    Ensures input variables are synchronized back to configuration dictionaries.
-    """
-    
-    def __init__(self, master, scenario_manager, scenario=None, on_save=None):
-        """
-        Constructs the modal dialog window.
-        
-        Parameters:
-            master (CTk): Root window to lock parent interactions.
-            scenario_manager (ScenarioManager): Config database controller.
-            scenario (dict): Optional existing scenario to edit.
-            on_save (function): Callback dispatched upon saving.
-        """
+    def __init__(self, master, manager, scenario: dict | None = None, on_save=None):
         super().__init__(master)
-        self.scenario_manager = scenario_manager
+        self.manager = manager
         self.on_save = on_save
         self.is_new = scenario is None
-        
-        # Instantiate model schema structure
-        self.scenario = scenario if scenario else {
-            "id": str(uuid.uuid4()),
-            "name": "",
-            "trigger": "",
-            "enabled": True,
-            "steps": []
-        }
-        
-        # Copy step items to local working copy to support cancel/revert actions
-        self.steps = list(self.scenario.get("steps", []))
-        
-        self.title("Edit Scenario" if not self.is_new else "New Scenario")
-        self.geometry("650x750")
-        self.configure(fg_color="#1E1E24")
+        self.scenario = scenario or {"id": str(uuid.uuid4()), "name": "", "trigger": "", "enabled": True, "steps": []}
+        self.steps = [dict(s) for s in self.scenario.get("steps", [])]
+        self._rows: list[tuple[ctk.StringVar, dict]] = []
+
+        self.title("New Scenario" if self.is_new else "Edit Scenario")
+        self.geometry("700x760")
+        self.minsize(640, 600)
+        self.configure(fg_color=theme.PANEL)
+        self.transient(master)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
-        
-        # --- Metadata Text Inputs ---
-        info_frame = ctk.CTkFrame(self, fg_color="#2A2A35", corner_radius=12)
-        info_frame.grid(row=0, column=0, padx=20, pady=20, sticky="ew")
-        info_frame.grid_columnconfigure(1, weight=1)
-        
-        lbl_font = ctk.CTkFont(family="Inter", size=14, weight="bold")
-        
-        ctk.CTkLabel(info_frame, text="Name:", font=lbl_font).grid(row=0, column=0, padx=20, pady=15, sticky="w")
-        self.entry_name = ctk.CTkEntry(info_frame, height=35)
-        self.entry_name.insert(0, self.scenario.get("name", ""))
-        self.entry_name.grid(row=0, column=1, padx=20, pady=15, sticky="ew")
-        
-        ctk.CTkLabel(info_frame, text="Voice Trigger:", font=lbl_font).grid(row=1, column=0, padx=20, pady=15, sticky="w")
-        self.entry_trigger = ctk.CTkEntry(info_frame, height=35)
-        self.entry_trigger.insert(0, self.scenario.get("trigger", ""))
-        self.entry_trigger.grid(row=1, column=1, padx=20, pady=15, sticky="ew")
-        
-        # --- Steps Section Header ---
-        header_frame = ctk.CTkFrame(self, fg_color="transparent")
-        header_frame.grid(row=1, column=0, padx=20, sticky="ew")
-        header_frame.grid_columnconfigure(0, weight=1)
-        
-        ctk.CTkLabel(header_frame, text="Action Steps", font=ctk.CTkFont(family="Inter", size=18, weight="bold")).grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(header_frame, text="+ Add Step", font=ctk.CTkFont(family="Inter", weight="bold"), width=100, height=35, corner_radius=6, command=self.add_step).grid(row=0, column=1, sticky="e")
-        
-        # --- Steps Layout Panel ---
-        self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self.scroll_frame.grid(row=2, column=0, padx=20, pady=10, sticky="nsew")
-        self.scroll_frame.grid_columnconfigure(0, weight=1)
-        
-        self.step_widgets = []
+
+        self._build_meta()
+        self._build_steps_header()
+        self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.scroll.grid(row=2, column=0, padx=24, pady=8, sticky="nsew")
+        self.scroll.grid_columnconfigure(0, weight=1)
+        self._build_footer()
         self.refresh_steps()
-        
-        # --- Bottom Save / Cancel Actions ---
-        save_frame = ctk.CTkFrame(self, fg_color="transparent")
-        save_frame.grid(row=3, column=0, padx=20, pady=20, sticky="e")
-        
-        ctk.CTkButton(save_frame, text="Cancel", width=100, fg_color="transparent", border_width=1, command=self.destroy).pack(side="left", padx=10)
-        ctk.CTkButton(save_frame, text="Save", width=100, command=self.save).pack(side="left")
+        self.after(150, self._modalize)
 
-        # Make the dialog modal (captures focus and blocks parent window clicks)
-        self.grab_set()
+    def _modalize(self):
+        try:
+            self.grab_set()
+            self.focus_force()
+        except Exception:
+            pass  # window not viewable yet; the dialog still works non-modally
 
+    # -------------------------------------------------------------- layout
+    def _build_meta(self):
+        box = theme.card(self)
+        box.grid(row=0, column=0, padx=24, pady=(24, 12), sticky="ew")
+        box.grid_columnconfigure(1, weight=1)
+        theme.label(box, "Name", 13, True, theme.TEXT_DIM).grid(row=0, column=0, padx=20, pady=(16, 8), sticky="w")
+        self.name_entry = theme.entry(box, placeholder_text="e.g. Morning routine")
+        self.name_entry.insert(0, self.scenario.get("name", ""))
+        self.name_entry.grid(row=0, column=1, padx=20, pady=(16, 8), sticky="ew")
+        theme.label(box, "Trigger phrase", 13, True, theme.TEXT_DIM).grid(row=1, column=0, padx=20, pady=(0, 16),
+                                                                          sticky="w")
+        self.trigger_entry = theme.entry(box, placeholder_text="e.g. start my morning")
+        self.trigger_entry.insert(0, self.scenario.get("trigger", ""))
+        self.trigger_entry.grid(row=1, column=1, padx=20, pady=(0, 16), sticky="ew")
+
+    def _build_steps_header(self):
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=1, column=0, padx=24, pady=(8, 0), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        theme.label(header, "Steps", 18, True).grid(row=0, column=0, sticky="w")
+        theme.button(header, "+ Add Step", self.add_step, "primary", width=110).grid(row=0, column=1)
+
+    def _build_footer(self):
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=3, column=0, padx=24, pady=16, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        self.error = theme.label(footer, "", 12, color=theme.RED)
+        self.error.grid(row=0, column=0, sticky="w")
+        theme.button(footer, "Cancel", self.destroy, "ghost", width=100, height=38).grid(row=0, column=1, padx=8)
+        theme.button(footer, "Save Scenario", self.save, "primary", width=130, height=38).grid(row=0, column=2)
+
+    # --------------------------------------------------------------- steps
     def refresh_steps(self):
-        """
-        Rebuilds the steps editing list based on self.steps list state.
-        Generates contextual inputs dynamically matching each step's type.
-        """
-        # Clear past elements
-        for w in self.scroll_frame.winfo_children():
-            w.destroy()
-        self.step_widgets.clear()
-        
+        for widget in self.scroll.winfo_children():
+            widget.destroy()
+        self._rows.clear()
         for i, step in enumerate(self.steps):
-            frame = ctk.CTkFrame(self.scroll_frame, fg_color="#2A2A35", corner_radius=8)
-            frame.grid(row=i, column=0, pady=5, sticky="ew")
-            frame.grid_columnconfigure(2, weight=1)
-            
-            # Step Number Label
-            lbl_step = ctk.CTkLabel(frame, text=f"{i+1}.", font=ctk.CTkFont(family="Inter", size=14, weight="bold"), text_color="gray")
-            lbl_step.grid(row=0, column=0, padx=(15, 5), pady=15)
-            
-            # Step Action Dropdown Selector
-            type_var = ctk.StringVar(value=step.get("type", "speak"))
-            opt_type = ctk.CTkOptionMenu(
-                frame, 
-                values=["speak", "wait", "open_app", "navigate", "open_tab", "click", "type", "media_control"], 
-                variable=type_var, 
-                command=lambda v, idx=i: self.change_step_type(idx, v), 
-                width=130,
-                height=30
-            )
-            opt_type.grid(row=0, column=1, padx=5, pady=15)
-            
-            # Contextual inputs panel
-            param_frame = ctk.CTkFrame(frame, fg_color="transparent")
-            param_frame.grid(row=0, column=2, padx=10, pady=15, sticky="ew")
-            param_frame.grid_columnconfigure(0, weight=1)
-            
-            widgets = {}
-            step_type = type_var.get()
-            
-            # DYNAMIC INPUT DISPATCH
-            if step_type == "speak":
-                ctk.CTkLabel(param_frame, text="Speech Output (Jarvis will say this):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. Welcome back, master.", height=32)
-                entry.insert(0, step.get("text", ""))
-                entry.pack(fill="x")
-                widgets["text"] = entry
-            elif step_type == "wait":
-                ctk.CTkLabel(param_frame, text="Pause Duration (Seconds to wait):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. 1.5", height=32)
-                entry.insert(0, str(step.get("seconds", "1.0")))
-                entry.pack(fill="x")
-                widgets["seconds"] = entry
-            elif step_type == "open_app":
-                ctk.CTkLabel(param_frame, text="Open App (Natively on Windows):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. notepad or chrome", height=32)
-                entry.insert(0, step.get("target", ""))
-                entry.pack(fill="x")
-                widgets["target"] = entry
-            elif step_type in ["navigate", "open_tab"]:
-                ctk.CTkLabel(param_frame, text="Navigate/Open Tab (Enter URL):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. https://google.com", height=32)
-                entry.insert(0, step.get("url", ""))
-                entry.pack(fill="x")
-                widgets["url"] = entry
-            elif step_type == "click":
-                ctk.CTkLabel(param_frame, text="Browser Click Target (CSS Selector):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry = ctk.CTkEntry(param_frame, placeholder_text="e.g. button.submit or #search-bar", height=32)
-                entry.insert(0, step.get("selector", ""))
-                entry.pack(fill="x")
-                widgets["selector"] = entry
-            elif step_type == "type":
-                ctk.CTkLabel(param_frame, text="Browser Input Target (CSS Selector):", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry1 = ctk.CTkEntry(param_frame, placeholder_text="CSS Selector (e.g. input#q)", height=32)
-                entry1.insert(0, step.get("selector", ""))
-                entry1.pack(fill="x", pady=(0, 5))
-                ctk.CTkLabel(param_frame, text="Text to Type:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                entry2 = ctk.CTkEntry(param_frame, placeholder_text="e.g. Hello world", height=32)
-                entry2.insert(0, step.get("text", ""))
-                entry2.pack(fill="x")
-                widgets["selector"] = entry1
-                widgets["text"] = entry2
-            elif step_type == "media_control":
-                ctk.CTkLabel(param_frame, text="Media Action:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#A1A1AA", anchor="w").pack(fill="x", pady=(0, 2))
-                cmd_var = ctk.StringVar(value=step.get("command", "pause"))
-                opt_cmd = ctk.CTkOptionMenu(param_frame, values=["play", "pause", "toggle", "next", "previous", "volume up", "volume down", "mute"], variable=cmd_var, height=32)
-                opt_cmd.pack(fill="x")
-                widgets["command"] = opt_cmd
-                
-            # Rearrangement controls (Up/Down arrows and Delete 'X')
-            ctrl_frame = ctk.CTkFrame(frame, fg_color="transparent")
-            ctrl_frame.grid(row=0, column=3, padx=10, pady=15)
-            
-            if i > 0:
-                ctk.CTkButton(ctrl_frame, text="▲", width=30, height=30, command=lambda idx=i: self.move_step(idx, -1)).pack(side="left", padx=2)
-            if i < len(self.steps) - 1:
-                ctk.CTkButton(ctrl_frame, text="▼", width=30, height=30, command=lambda idx=i: self.move_step(idx, 1)).pack(side="left", padx=2)
-                
-            ctk.CTkButton(ctrl_frame, text="X", width=30, height=30, fg_color="#EF4444", hover_color="#B91C1C", command=lambda idx=i: self.delete_step(idx)).pack(side="left", padx=2)
-            
-            self.step_widgets.append((type_var, widgets))
+            self._build_step(i, step)
 
-    def change_step_type(self, index: int, new_type: str):
-        """
-        Alters the type of a step at the index and re-renders parameters inputs.
-        """
-        self.sync_steps()
+    def _build_step(self, index: int, step: dict):
+        frame = theme.card(self.scroll, corner_radius=10)
+        frame.grid(row=index, column=0, pady=6, sticky="ew")
+        frame.grid_columnconfigure(2, weight=1)
+
+        theme.label(frame, f"{index + 1}.", 14, True, theme.TEXT_MUTED).grid(row=0, column=0, padx=(16, 6), pady=14,
+                                                                             sticky="n")
+        step_type = step.get("type", "speak")
+        if step_type not in STEP_FIELDS:
+            step_type = "speak"
+        type_var = ctk.StringVar(value=step_type)
+        theme.option_menu(frame, list(STEP_FIELDS), variable=type_var, width=130,
+                          command=lambda value, i=index: self._change_type(i, value)).grid(row=0, column=1, padx=6,
+                                                                                         pady=14, sticky="n")
+
+        params = ctk.CTkFrame(frame, fg_color="transparent")
+        params.grid(row=0, column=2, padx=10, pady=12, sticky="ew")
+        params.grid_columnconfigure(0, weight=1)
+        widgets = {}
+        for key, caption, kind, placeholder in STEP_FIELDS[step_type]:
+            widgets[key] = (kind, self._build_field(params, step, key, caption, kind, placeholder))
+
+        controls = ctk.CTkFrame(frame, fg_color="transparent")
+        controls.grid(row=0, column=3, padx=12, pady=14, sticky="n")
+        if index > 0:
+            theme.button(controls, "▲", lambda i=index: self._move(i, -1), "secondary", width=30, height=28).pack(
+                side="left", padx=2)
+        if index < len(self.steps) - 1:
+            theme.button(controls, "▼", lambda i=index: self._move(i, 1), "secondary", width=30, height=28).pack(
+                side="left", padx=2)
+        theme.button(controls, "✕", lambda i=index: self._delete(i), "danger", width=30, height=28).pack(
+            side="left", padx=2)
+        self._rows.append((type_var, widgets))
+
+    @staticmethod
+    def _build_field(parent, step: dict, key: str, caption: str, kind: str, placeholder: str):
+        if kind == "check":
+            var = ctk.BooleanVar(value=bool(step.get(key, False)))
+            theme.checkbox(parent, caption, variable=var).pack(anchor="w", pady=(4, 0))
+            return var
+        theme.label(parent, caption, 11, True, theme.TEXT_DIM).pack(fill="x", pady=(0, 2))
+        if kind == "media":
+            current = LEGACY_MEDIA.get(step.get(key, ""), step.get(key, "play_pause"))
+            var = ctk.StringVar(value=current if current in MEDIA_COMMANDS else "play_pause")
+            theme.option_menu(parent, MEDIA_COMMANDS, variable=var).pack(fill="x")
+            return var
+        field = theme.entry(parent, placeholder_text=placeholder)
+        value = step.get(key, "1.0" if kind == "number" else "")
+        field.insert(0, str(value))
+        field.pack(fill="x", pady=(0, 4))
+        return field
+
+    def _collect(self) -> str | None:
+        """Copies widget values into `self.steps`. Returns an error message or None."""
+        error = None
+        for i, (type_var, widgets) in enumerate(self._rows):
+            step = {"type": type_var.get()}
+            for key, (kind, widget) in widgets.items():
+                if kind == "check":
+                    step[key] = bool(widget.get())
+                elif kind == "media":
+                    step[key] = widget.get()
+                elif kind == "number":
+                    try:
+                        step[key] = float(widget.get().strip())
+                    except ValueError:
+                        step[key] = 1.0
+                        error = error or f"Step {i + 1}: seconds must be a number."
+                else:
+                    step[key] = widget.get().strip()
+            self.steps[i] = step
+        return error
+
+    def _change_type(self, index: int, new_type: str):
+        self._collect()
         self.steps[index] = {"type": new_type}
         self.refresh_steps()
 
     def add_step(self):
-        """
-        Appends a blank step block to the list.
-        """
-        self.sync_steps()
-        self.steps.append({"type": "speak", "text": ""})
+        self._collect()
+        self.steps.append(dict(DEFAULT_STEP))
         self.refresh_steps()
-        
-    def delete_step(self, index: int):
-        """
-        Removes a step from the scenario list.
-        """
-        self.sync_steps()
+
+    def _delete(self, index: int):
+        self._collect()
         self.steps.pop(index)
         self.refresh_steps()
-        
-    def move_step(self, index: int, direction: int):
-        """
-        Swaps step ordering up or down.
-        """
-        self.sync_steps()
-        new_idx = index + direction
-        self.steps[index], self.steps[new_idx] = self.steps[new_idx], self.steps[index]
+
+    def _move(self, index: int, direction: int):
+        self._collect()
+        other = index + direction
+        self.steps[index], self.steps[other] = self.steps[other], self.steps[index]
         self.refresh_steps()
 
-    def sync_steps(self):
-        """
-        Reads values entered in CustomTkinter UI widgets back into self.steps.
-        Called before any rearrangement, insertions, or deletions to prevent data loss.
-        """
-        for i, (type_var, widgets) in enumerate(self.step_widgets):
-            step = {"type": type_var.get()}
-            for key, widget in widgets.items():
-                if isinstance(widget, ctk.CTkEntry):
-                    step[key] = widget.get()
-                elif isinstance(widget, ctk.CTkOptionMenu):
-                    step[key] = widget.get()
-            self.steps[i] = step
-
+    # ---------------------------------------------------------------- save
     def save(self):
-        """
-        Synchronizes step widgets data, commits changes to self.scenario database copy,
-        triggers settings.json disk save, invokes callback, and closes.
-        """
-        self.sync_steps()
-        name = self.entry_name.get()
-        trigger = self.entry_trigger.get()
-        
-        self.scenario["name"] = name
-        self.scenario["trigger"] = trigger.lower()
-        self.scenario["steps"] = self.steps
-        
+        error = self._collect()
+        name = self.name_entry.get().strip()
+        trigger = self.trigger_entry.get().strip().lower()
+        if not name:
+            error = "Give the scenario a name."
+        elif not trigger:
+            error = "Enter the phrase that triggers this scenario."
+        if error:
+            self.error.configure(text=error)
+            return
+        self.scenario.update(name=name, trigger=trigger, steps=self.steps)
         if self.is_new:
-            self.scenario_manager.scenarios.append(self.scenario)
-            
-        self.scenario_manager.save()
+            self.manager.scenarios.append(self.scenario)
+        self.manager.save()
         if self.on_save:
             self.on_save()
         self.destroy()

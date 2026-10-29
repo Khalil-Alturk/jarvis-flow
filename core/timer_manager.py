@@ -1,173 +1,123 @@
 """
-Smart Jarvis - Timer & Alarm Manager
-------------------------------------
-This module manages background timers and alarms. It supports setting countdown
-timers and alarms, listing active timers/alarms, cancelling them, and playing
-audio/speech notifications when they expire.
+Smart Jarvis - Timers and alarms
+--------------------------------
+Countdown timers and clock-time alarms that live inside Jarvis. One
+scheduler thread wakes for the next due item, so any number of timers costs
+a single thread. On expiry, a chime plays and the label is spoken.
 """
 
+import itertools
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+
 from core import sound_fx
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass
 class TimerItem:
-    def __init__(self, timer_id: str, label: str, duration: float, is_alarm: bool = False, target_time: datetime = None):
-        self.timer_id = timer_id
-        self.label = label
-        self.duration = duration  # seconds
-        self.is_alarm = is_alarm
-        self.start_time = datetime.now()
-        self.target_time = target_time if target_time else (self.start_time + timedelta(seconds=duration))
-        self.timer_thread = None
-        self.cancelled = False
+    timer_id: int
+    label: str
+    due: datetime
+    is_alarm: bool = False
+    created: datetime = field(default_factory=datetime.now)
 
     def remaining_seconds(self) -> float:
-        rem = (self.target_time - datetime.now()).total_seconds()
-        return max(0.0, rem)
+        return max(0.0, (self.due - datetime.now()).total_seconds())
 
-    def formatted_remaining(self) -> str:
+    def describe(self) -> str:
+        kind = "Alarm" if self.is_alarm else "Timer"
+        if self.is_alarm:
+            return f"{kind} '{self.label}' at {self.due.strftime('%I:%M %p').lstrip('0')}"
         rem = int(self.remaining_seconds())
-        mins, secs = divmod(rem, 60)
-        hours, mins = divmod(mins, 60)
-        if hours > 0:
-            return f"{hours}h {mins}m {secs}s"
-        elif mins > 0:
-            return f"{mins}m {secs}s"
-        else:
-            return f"{secs}s"
+        h, rem = divmod(rem, 3600)
+        m, s = divmod(rem, 60)
+        left = f"{h}h {m}m {s}s" if h else (f"{m}m {s}s" if m else f"{s}s")
+        return f"{kind} '{self.label}': {left} left"
+
 
 class TimerManager:
-    """
-    Manages timers and alarms running in background threads.
-    """
     def __init__(self, mouth=None, app_state=None):
         self.mouth = mouth
         self.app_state = app_state
-        self.active_timers = []
-        self._lock = threading.Lock()
-        self._timer_counter = 0
-        logger.info("TimerManager initialized.")
+        self._items: list[TimerItem] = []
+        self._ids = itertools.count(1)
+        self._cond = threading.Condition()
+        threading.Thread(target=self._scheduler, name="timers", daemon=True).start()
 
-    def start_timer(self, duration: float, label: str = "Timer", is_alarm: bool = False) -> TimerItem:
-        """
-        Starts a timer or alarm for a given duration in seconds.
-        """
-        if duration <= 0:
-            logger.warning(f"Invalid duration for timer: {duration}")
-            return None
-
-        with self._lock:
-            self._timer_counter += 1
-            t_id = str(self._timer_counter)
-            if not label or label.strip().lower() in ["timer", "alarm", "none", ""]:
-                label = f"Alarm" if is_alarm else f"Timer #{t_id}"
-
-            item = TimerItem(
-                timer_id=t_id,
-                label=label,
-                duration=duration,
-                is_alarm=is_alarm
-            )
-            self.active_timers.append(item)
-
-        # Spawn background thread to wait for duration
-        def _wait_and_trigger():
-            time.sleep(duration)
-            if not item.cancelled:
-                self._on_timer_expire(item)
-
-        t_thread = threading.Thread(target=_wait_and_trigger, daemon=True)
-        item.timer_thread = t_thread
-        t_thread.start()
-
-        item_type = "Alarm" if is_alarm else "Timer"
-        logger.info(f"Started {item_type} '{item.label}' for {duration} seconds (expires at {item.target_time.strftime('%I:%M:%S %p')}).")
+    def start_timer(self, seconds: float, label: str = "") -> TimerItem:
+        if seconds <= 0:
+            raise ValueError("Timer duration must be positive.")
+        with self._cond:
+            tid = next(self._ids)
+            item = TimerItem(tid, (label or "").strip() or f"Timer {tid}", datetime.now() + timedelta(seconds=seconds))
+            self._items.append(item)
+            self._cond.notify()
+        logger.info(f"Timer set: {item.describe()}")
         return item
 
-    def cancel_timer(self, query: str = "") -> list[str]:
-        """
-        Cancels active timers or alarms matching query. If query is empty or "all", cancels all.
-        """
-        cancelled_labels = []
-        with self._lock:
-            query_clean = query.strip().lower()
-            remaining_items = []
-            for item in self.active_timers:
-                match = False
-                if not query_clean or query_clean in ["all", "everything", "timers", "alarms"]:
-                    match = True
-                elif query_clean in item.label.lower() or item.timer_id == query_clean:
-                    match = True
+    def set_alarm(self, hour: int, minute: int, label: str = "") -> TimerItem:
+        now = datetime.now()
+        due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if due <= now:
+            due += timedelta(days=1)
+        with self._cond:
+            tid = next(self._ids)
+            item = TimerItem(tid, (label or "").strip() or "Alarm", due, is_alarm=True)
+            self._items.append(item)
+            self._cond.notify()
+        logger.info(f"Alarm set: {item.describe()}")
+        return item
 
-                if match:
-                    item.cancelled = True
-                    cancelled_labels.append(item.label)
-                    logger.info(f"Cancelled timer/alarm '{item.label}'")
-                else:
-                    remaining_items.append(item)
+    def cancel(self, query: str = "") -> list[str]:
+        """Cancels items whose label contains `query`; empty/'all' cancels everything."""
+        q = (query or "").strip().lower()
+        everything = q in ("", "all", "everything", "timers", "alarms")
+        with self._cond:
+            cancelled = [i for i in self._items if everything or q in i.label.lower() or q == str(i.timer_id)]
+            self._items = [i for i in self._items if i not in cancelled]
+            self._cond.notify()
+        return [i.label for i in cancelled]
 
-            self.active_timers = remaining_items
-        return cancelled_labels
+    def list(self) -> list[str]:
+        with self._cond:
+            return [i.describe() for i in sorted(self._items, key=lambda i: i.due)]
 
-    def list_timers(self) -> list[str]:
-        """
-        Returns descriptions of all active timers and alarms.
-        """
-        with self._lock:
-            # Filter out expired items
-            self.active_timers = [t for t in self.active_timers if not t.cancelled and t.remaining_seconds() > 0]
-            descriptions = []
-            for item in self.active_timers:
-                kind = "Alarm" if item.is_alarm else "Timer"
-                descriptions.append(f"{kind} '{item.label}': {item.formatted_remaining()} remaining (expires at {item.target_time.strftime('%I:%M %p')})")
-            return descriptions
+    # Backwards-compatible name used by older callers.
+    list_timers = list
 
-    def _on_timer_expire(self, item: TimerItem):
-        """
-        Triggered when a timer or alarm expires.
-        """
-        kind = "Alarm" if item.is_alarm else "Timer"
-        logger.info(f"{kind} expired: '{item.label}'")
+    def _scheduler(self):
+        while True:
+            with self._cond:
+                if not self._items:
+                    self._cond.wait()
+                    continue
+                nxt = min(self._items, key=lambda i: i.due)
+                wait = (nxt.due - datetime.now()).total_seconds()
+                if wait > 0:
+                    self._cond.wait(timeout=min(wait, 30.0))
+                    continue
+                self._items.remove(nxt)
+            try:
+                self._expire(nxt)
+            except Exception:
+                logger.exception(f"Timer expiry handler failed for '{nxt.label}'")
 
-        # Remove from active list
-        with self._lock:
-            if item in self.active_timers:
-                self.active_timers.remove(item)
-
-        # Update app_state status
+    def _expire(self, item: TimerItem):
+        kind = "alarm" if item.is_alarm else "timer"
+        logger.info(f"{kind.capitalize()} done: {item.label}")
         if self.app_state:
-            self.app_state.status = f"{kind} Up: {item.label}"
-            overlay = getattr(self.app_state, 'overlay', None)
-            if overlay:
-                try:
-                    overlay.show_done()
-                except Exception:
-                    pass
+            self.app_state.notify_event("timer", f"{kind.capitalize()}: {item.label}")
 
-        # Play sound chimes in a short loop (3 times)
-        def _play_alarm_sounds():
+        def chime():
             for _ in range(3):
-                if item.cancelled:
-                    break
                 sound_fx.play_sound("activation")
-                time.sleep(0.4)
-                sound_fx.play_sound("deactivation")
-                time.sleep(0.4)
+                time.sleep(0.5)
 
-        threading.Thread(target=_play_alarm_sounds, daemon=True).start()
-
-        # Announce expiry via Text-to-Speech
+        threading.Thread(target=chime, daemon=True).start()
         if self.mouth:
-            announce_text = f"Your {kind.lower()} for {item.label} is done!"
-            self.mouth.speak(announce_text)
-
-        if self.app_state:
-            def _reset():
-                time.sleep(4.0)
-                if self.app_state.status.startswith(f"{kind} Up:"):
-                    self.app_state.status = "Idle"
-            threading.Thread(target=_reset, daemon=True).start()
+            self.mouth.speak(f"Your {kind} {item.label} is done." if not item.label.lower().startswith(kind) else f"{item.label} is done.")

@@ -1,113 +1,111 @@
-"""
-Smart Jarvis - Main GUI Application Frame
-------------------------------------------
-This module implements the CustomTkinter root window (`App`). It configures the
-dark theme, builds the sidebar navigation frame, initializes the page layouts
-(Dashboard, Scenarios, History, Settings), and handles page raising navigation.
-"""
+"""Main window: sidebar navigation, page container, footer status and overlay."""
+
+import logging
 
 import customtkinter as ctk
-from gui.dashboard import DashboardPage
-from gui.scenarios_page import ScenariosPage
-from gui.history_page import HistoryPage
-from gui.settings_page import SettingsPage
-from gui.overlay import DynamicIsland
 
-# Configure global CustomTkinter appearance settings
+from gui import theme, ui_thread
+from gui.dashboard import DashboardPage
+from gui.history_page import HistoryPage
+from gui.overlay import StatusOverlay
+from gui.scenarios_page import ScenariosPage
+from gui.settings_page import SettingsPage
+
+logger = logging.getLogger(__name__)
+
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
+PAGES = ("Dashboard", "History", "Scenarios", "Settings")
+
+
 class App(ctk.CTk):
-    """
-    App acts as the root window for the Smart Jarvis desktop interface.
-    Builds a two-column grid: Sidebar navigation and main content.
-    """
-    
-    def __init__(self, app_state, scenario_manager, config):
-        """
-        Initializes the root window, creates sidebar menus, and builds pages.
-        
-        Parameters:
-            app_state (AppState): Thread-safe state manager.
-            scenario_manager (ScenarioManager): Custom macros list.
-            config (Config): System config loader.
-        """
+    def __init__(self, jarvis):
         super().__init__()
-        self.app_state = app_state
-        self.scenario_manager = scenario_manager
-        self.config = config
-        
-        self.title("Jarvis Flow Control Panel")
-        self.geometry("900x600")
-        
-        # Configure layout grid (Sidebar: col 0, Main contents: col 1)
+        self.jarvis = jarvis
+        self.title("Smart Jarvis")
+        self.geometry("1040x700")
+        self.minsize(940, 620)
+        self.configure(fg_color=theme.BG)
+
+        ui_thread.install(self)
+
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(1, weight=1)
-        
-        # --- Sidebar Navigation Frame ---
-        self.sidebar_frame = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color="#111115")
-        self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        self.sidebar_frame.grid_rowconfigure(5, weight=1)
-        
-        # Brand logo title
-        self.logo_label = ctk.CTkLabel(self.sidebar_frame, text="Jarvis Flow", font=ctk.CTkFont(family="Inter", size=22, weight="bold"))
-        self.logo_label.grid(row=0, column=0, padx=20, pady=(30, 30))
-        
-        # Sidebar page routing buttons
-        btn_font = ctk.CTkFont(family="Inter", size=14, weight="bold")
-        
-        self.btn_dashboard = ctk.CTkButton(self.sidebar_frame, text="Dashboard", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Dashboard"))
-        self.btn_dashboard.grid(row=1, column=0, padx=15, pady=5, sticky="ew")
-        
-        self.btn_scenarios = ctk.CTkButton(self.sidebar_frame, text="Scenarios", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Scenarios"))
-        self.btn_scenarios.grid(row=2, column=0, padx=15, pady=5, sticky="ew")
-        
-        self.btn_history = ctk.CTkButton(self.sidebar_frame, text="History", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("History"))
-        self.btn_history.grid(row=3, column=0, padx=15, pady=5, sticky="ew")
-        
-        self.btn_settings = ctk.CTkButton(self.sidebar_frame, text="Settings", font=btn_font, anchor="w", fg_color="transparent", hover_color="#2A2A35", height=40, command=lambda: self.select_page("Settings"))
-        self.btn_settings.grid(row=4, column=0, padx=15, pady=5, sticky="ew")
-        
-        # --- Main Content Frame ---
-        self.main_frame = ctk.CTkFrame(self, corner_radius=0, fg_color="#1E1E24")
-        self.main_frame.grid(row=0, column=1, sticky="nsew")
-        self.main_frame.grid_rowconfigure(0, weight=1)
-        self.main_frame.grid_columnconfigure(0, weight=1)
-        
-        # Page frames dictionary
-        self.pages = {}
-        
-        # Instantiate page child components
-        self.pages["Dashboard"] = DashboardPage(self.main_frame, self.app_state)
-        self.pages["Scenarios"] = ScenariosPage(self.main_frame, self.scenario_manager)
-        self.pages["History"] = HistoryPage(self.main_frame, self.app_state)
-        self.pages["Settings"] = SettingsPage(self.main_frame, self.config)
-        
-        # Add all pages to grid overlapping so they occupy the same space
-        for page in self.pages.values():
-            page.grid(row=0, column=0, sticky="nsew")
-            
-        # Initialize the floating Dynamic Island overlay (above taskbar)
-        self.overlay = DynamicIsland(self)
-        self.app_state.overlay = self.overlay
-        
-        # Select initial page
+        self._build_sidebar()
+
+        self.main = ctk.CTkFrame(self, corner_radius=0, fg_color=theme.PANEL)
+        self.main.grid(row=0, column=1, sticky="nsew")
+        self.main.grid_rowconfigure(0, weight=1)
+        self.main.grid_columnconfigure(0, weight=1)
+
+        # Each page lives in its own holder: tkraise() only works on plain frames,
+        # not on CTkScrollableFrame (it would raise the inner canvas frame).
+        self.pages, self._holders = {}, {}
+        for name, cls in (("Dashboard", DashboardPage), ("History", HistoryPage), ("Scenarios", ScenariosPage),
+                          ("Settings", SettingsPage)):
+            holder = ctk.CTkFrame(self.main, fg_color="transparent", corner_radius=0)
+            holder.grid(row=0, column=0, sticky="nsew")
+            page = cls(holder, jarvis)
+            page.pack(fill="both", expand=True)
+            self.pages[name], self._holders[name] = page, holder
+
+        self.overlay = StatusOverlay(self, jarvis)
+
+        self._refresh_footer_soon = ui_thread.coalesced(self._refresh_footer)
+        jarvis.state.subscribe(self._refresh_footer_soon)
+        self._refresh_footer()
         self.select_page("Dashboard")
-        
-    def select_page(self, page_name: str):
-        """
-        Switches the main view by raising the targeted page frame to the top
-        and updates sidebar button accent highlight styling.
-        
-        Parameters:
-            page_name (str): Key matching targeted page frame.
-        """
-        # Recolor buttons to indicate the selected page
-        selected_color = "#7C3AED"
-        self.btn_dashboard.configure(fg_color=selected_color if page_name == "Dashboard" else "transparent")
-        self.btn_scenarios.configure(fg_color=selected_color if page_name == "Scenarios" else "transparent")
-        self.btn_history.configure(fg_color=selected_color if page_name == "History" else "transparent")
-        self.btn_settings.configure(fg_color=selected_color if page_name == "Settings" else "transparent")
-        
-        # Bring targeted page layout to front
-        self.pages[page_name].tkraise()
+
+    # -------------------------------------------------------------- sidebar
+    def _build_sidebar(self):
+        side = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color=theme.SIDEBAR)
+        side.grid(row=0, column=0, sticky="nsew")
+        side.grid_propagate(False)
+        side.grid_rowconfigure(len(PAGES) + 1, weight=1)
+
+        theme.label(side, "SMART JARVIS", 18, True).grid(row=0, column=0, padx=22, pady=(28, 28), sticky="w")
+
+        self._nav = {}
+        for row, name in enumerate(PAGES, start=1):
+            btn = ctk.CTkButton(side, text=name, anchor="w", height=42, corner_radius=8, font=theme.font(13, True),
+                                fg_color="transparent", hover_color=theme.CARD, text_color=theme.TEXT_DIM,
+                                command=lambda n=name: self.select_page(n))
+            btn.grid(row=row, column=0, padx=14, pady=3, sticky="ew")
+            self._nav[name] = btn
+        side.grid_columnconfigure(0, weight=1)
+
+        footer = ctk.CTkFrame(side, fg_color=theme.PANEL, corner_radius=10)
+        footer.grid(row=len(PAGES) + 2, column=0, padx=14, pady=20, sticky="ew")
+        footer.grid_columnconfigure(1, weight=1)
+        self._footer_dot = ctk.CTkLabel(footer, text="●", font=theme.font(14), text_color=theme.GREEN, width=20)
+        self._footer_dot.grid(row=0, column=0, padx=(12, 4), pady=12)
+        self._footer_text = theme.label(footer, "Starting", 12, True, theme.TEXT)
+        self._footer_text.grid(row=0, column=1, padx=(0, 12), pady=12, sticky="w")
+
+    def select_page(self, name: str):
+        for key, btn in self._nav.items():
+            active = key == name
+            btn.configure(fg_color=theme.ACCENT if active else "transparent",
+                          text_color="#FFFFFF" if active else theme.TEXT_DIM)
+        page = self.pages[name]
+        self._holders[name].tkraise()
+        on_show = getattr(page, "on_show", None)
+        if on_show:
+            on_show()
+
+    # --------------------------------------------------------------- footer
+    def _refresh_footer(self):
+        state = self.jarvis.state
+        if state.is_paused:
+            text, color = "Paused", theme.RED
+        else:
+            text = state.status or "Idle"
+            color = theme.status_color(text)
+        self._footer_dot.configure(text_color=color)
+        self._footer_text.configure(text=text)
+
+    def destroy(self):
+        ui_thread.uninstall()
+        super().destroy()
+

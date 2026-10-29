@@ -1,200 +1,216 @@
 """
-Smart Jarvis - Ear (Wake Word & Command Listener)
--------------------------------------------------
-This module handles continuous audio listening for the wake word ('hey_jarvis')
-using OpenWakeWord (ONNX model). Once detected, it records speech from the microphone
-using the `speech_recognition` package and passes the command to the Brain.
+Smart Jarvis - Ear (wake word + voice commands)
+-----------------------------------------------
+Listens for the wake word with openWakeWord on the shared audio hub, then
+captures the spoken command and hands its transcript to the Brain.
+
+Command endpointing: the streaming STT provider's own voice-activity
+detection signals the end of speech (Gemini Live ACTIVITY_END / Deepgram
+speech_final). A local energy detector backs it up: the command ends after
+`END_SILENCE_SECONDS` of quiet following speech, or is abandoned if nothing
+is said within `wake_word.no_speech_timeout`.
+
+`trigger()` starts command capture without the wake word (GUI "Talk" button).
 """
 
 import logging
+import queue
+import threading
 import time
-import winsound
-import speech_recognition as sr
-import pyaudio
+
 import numpy as np
-from openwakeword.model import Model
-from openwakeword.utils import download_models
-from core import cursor_fx
-from core import sound_fx
+
+from core import cursor_fx, sound_fx
+from core.audio import AudioRecorder, rms
+from core.stt import STTError
 
 logger = logging.getLogger(__name__)
 
+SPEECH_RMS = 0.015
+END_SILENCE_SECONDS = 1.3
+SPEAKING_THRESHOLD_BOOST = 0.25  # harder to trigger while Jarvis itself is talking
+
+
 class Ear:
-    """
-    Ear manages a continuous audio input stream listening for wake words.
-    When triggered, it halts wake word evaluation, records a phrase command,
-    sends it to the Whisper Engine for transcription, and invokes the Brain's command processor.
-    """
-    
-    def __init__(self, brain, app_state=None, config=None, whisper_engine=None):
-        """
-        Initializes the Ear listener module, downloads and loads wake word models.
-        
-        Parameters:
-            brain (Brain): System parsing engine to send intents to.
-            app_state (AppState): Thread-safe app state manager.
-            config (Config): Settings manager.
-            whisper_engine (WhisperEngine): Speech-to-Text engine.
-        """
+    def __init__(self, config, audio_hub, stt, brain, app_state=None, mouth=None):
+        self.config = config
+        self.audio = audio_hub
+        self.stt = stt
         self.brain = brain
         self.app_state = app_state
-        self.config = config
-        self.whisper_engine = whisper_engine
-        
-        self.wakeword_model = self.config.wake_word if self.config else "hey_jarvis"
-        logger.info(f"Initializing OpenWakeWord with model: {self.wakeword_model}")
-        
-        # Download models if not present on disk
-        logger.info("Downloading ONNX models via openwakeword (this may take a moment on first run)...")
-        try:
-            download_models(model_names=[self.wakeword_model])
-        except Exception as e:
-            logger.error(f"Failed to download OpenWakeWord models: {e}")
-        
-        # Load ONNX models for wake word classification
-        try:
-            self.oww_model = Model(wakeword_models=[self.wakeword_model], inference_framework="onnx")
-        except Exception as e:
-            logger.error(f"Failed to load OpenWakeWord model: {e}")
-            self.oww_model = None
+        self.mouth = mouth
+        self.model = None
+        self.model_name = None
+        self._blocks: queue.Queue = queue.Queue(maxsize=200)
+        self._token = None
+        self._busy = threading.Event()
+        self._running = False
+        self.blocked = lambda: False  # set by the runtime, e.g. "dictation is recording"
 
-        # SpeechRecognizer setup
-        self.recognizer = sr.Recognizer()
-        
-        # Audio stream settings (16kHz, mono, 16-bit PCM for OpenWakeWord)
-        self.FORMAT = pyaudio.paInt16
-        self.CHANNELS = 1
-        self.RATE = 16000
-        self.CHUNK = 1280
-        self.audio = pyaudio.PyAudio()
-        
-        logger.info("Ear initialized. Ready to listen for wake words.")
+    # ------------------------------------------------------------ lifecycle
+    def start(self):
+        self._running = True
+        threading.Thread(target=self._load_model, name="wakeword-load", daemon=True).start()
+        self._token = self.audio.subscribe(self._on_block)
+        threading.Thread(target=self._loop, name="wakeword", daemon=True).start()
 
-    def start_listening(self):
-        """
-        Runs the infinite listening loop.
-        Captures audio chunks, feeds them to the OpenWakeWord classifier,
-        and triggers command speech recognition upon a threshold match.
-        """
-        if not self.oww_model:
-            logger.error("Wake word model not loaded. Exiting listen loop.")
+    def stop(self):
+        self._running = False
+        if self._token is not None:
+            self.audio.unsubscribe(self._token)
+
+    def _load_model(self):
+        name = self.config.get("wake_word.model", "hey_jarvis")
+        try:
+            from openwakeword.model import Model
+            from openwakeword.utils import download_models
+
+            try:
+                download_models(model_names=[name])
+            except Exception as e:
+                logger.debug(f"openWakeWord download skipped: {e}")
+            self.model = Model(wakeword_models=[name], inference_framework="onnx")
+            self.model_name = name
+            logger.info(f"Wake word ready: '{name.replace('_', ' ')}'")
+            if self.app_state and self.app_state.status == "Starting":
+                self.app_state.status = "Idle"
+        except Exception as e:
+            logger.error(f"Wake word model '{name}' failed to load: {e}. Voice commands still work via the Talk button.")
+            if self.app_state:
+                self.app_state.notify_event("error", f"Wake word unavailable: {e}")
+
+    # ------------------------------------------------------------ detection
+    def _on_block(self, data: bytes):
+        try:
+            self._blocks.put_nowait(data)
+        except queue.Full:
+            pass
+
+    def _loop(self):
+        while self._running:
+            try:
+                block = self._blocks.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if self.model is None or self._busy.is_set() or self.blocked():
+                continue
+            if not self.config.get("wake_word.enabled", True) or (self.app_state and self.app_state.is_paused):
+                continue
+            if self.config.get("wake_word.model", "hey_jarvis") != self.model_name:
+                self.model = None
+                threading.Thread(target=self._load_model, daemon=True).start()
+                continue
+            scores = self.model.predict(np.frombuffer(block, dtype=np.int16))
+            score = max(scores.values()) if scores else 0.0
+            threshold = float(self.config.get("wake_word.threshold", 0.5))
+            if self.mouth and self.mouth.is_speaking:
+                threshold += SPEAKING_THRESHOLD_BOOST
+            if score >= threshold:
+                logger.info(f"Wake word detected (score {score:.2f})")
+                self.model.reset()
+                self.trigger()
+
+    # -------------------------------------------------------------- command
+    def trigger(self):
+        """Starts listening for a command (non-blocking). Ignored if one is already in progress."""
+        if self._busy.is_set():
             return
+        self._busy.set()
+        threading.Thread(target=self._command_turn, name="voice-command", daemon=True).start()
 
-        logger.info("Started listening loop...")
-        
-        # Open continuous PyAudio input stream
-        stream = self.audio.open(
-            format=self.FORMAT,
-            channels=self.CHANNELS,
-            rate=self.RATE,
-            input=True,
-            frames_per_buffer=self.CHUNK
-        )
-        
+    def _command_turn(self):
+        try:
+            if self.mouth:
+                self.mouth.stop()
+            sound_fx.play_sound("activation")
+            cursor_fx.set_cursor_listening()
+            if self.app_state:
+                self.app_state.status = "Listening"
+                self.app_state.notify_event("listening", "Command")
+
+            text = self._capture_command()
+            cursor_fx.restore_cursor()
+            if not text:
+                sound_fx.play_sound("deactivation")
+                if self.app_state:
+                    self.app_state.status = "Idle"
+                    self.app_state.notify_event("done", "")
+                return
+            self.brain.process_command(text)
+        except Exception:
+            logger.exception("Voice command failed")
+            cursor_fx.restore_cursor()
+            if self.app_state:
+                self.app_state.status = "Idle"
+        finally:
+            # Drop audio that queued up while we were busy so it can't re-trigger.
+            while not self._blocks.empty():
+                try:
+                    self._blocks.get_nowait()
+                except queue.Empty:
+                    break
+            if self.model is not None:
+                self.model.reset()
+            self._busy.clear()
+
+    def _capture_command(self) -> str:
+        no_speech_timeout = float(self.config.get("wake_word.no_speech_timeout", 6.0))
+        max_seconds = float(self.config.get("wake_word.max_command_seconds", 20.0))
+        speech_end = threading.Event()
+
+        session = self.stt.create_stream()
+        if session is not None:
+            session.on_speech_end = speech_end.set
+        recorder = AudioRecorder(self.audio).start()
+
+        started = time.monotonic()
+        heard_speech = False
+        last_voice = started
         try:
             while True:
-                # Respect global GUI pause commands or config toggle
-                if (self.app_state and self.app_state.is_paused) or (self.config and not self.config.ear_enabled):
-                    if self.app_state:
-                        self.app_state.status = "Paused"
-                    time.sleep(0.5)
-                    continue
-                    
-                if self.app_state and self.app_state.status == "Idle":
-                    self.app_state.status = "Listening for wake word"
-
-                # Read audio block
-                data = stream.read(self.CHUNK, exception_on_overflow=False)
-                # Convert bytes to numpy 16-bit int array
-                audio_data = np.frombuffer(data, dtype=np.int16)
-                
-                # Predict probability
-                prediction = self.oww_model.predict(audio_data)
-                max_score = max(prediction.values()) if prediction else 0.0
-                
-                # Trigger action on positive classification
-                if max_score > 0.5:
-                    logger.info(f"Wake word detected! Score: {max_score}")
-                    
-                    # Play activation sound to notify user we are listening
-                    sound_fx.play_sound("activation")
-                    
-                    # Stop continuous stream to use microphone for speech recognition
-                    stream.stop_stream()
-                    
-                    # Run a follow-up conversation loop
-                    got_command = True
-                    while got_command:
-                        got_command = self._listen_and_transcribe()
-                        if got_command:
-                            # Soft chime denoting follow-up capability
-                            sound_fx.play_sound("activation")
-                    
-                    # Play deactivation sound when exiting conversation mode
-                    sound_fx.play_sound("deactivation")
-                    logger.info("Conversation ended. Returning to wake word mode.")
-                    
-                    # Reset model internally to clear past buffers
-                    self.oww_model.reset()
-                    stream.start_stream()
-                    
-        except KeyboardInterrupt:
-            logger.info("Stopping listening loop.")
+                try:
+                    block = recorder.queue.get(timeout=0.2)
+                except queue.Empty:
+                    block = None
+                now = time.monotonic()
+                if block is not None:
+                    if session is not None:
+                        session.send_audio(block)
+                    if rms(block) > SPEECH_RMS:
+                        heard_speech = True
+                        last_voice = now
+                if heard_speech and (speech_end.is_set() or now - last_voice > END_SILENCE_SECONDS):
+                    break
+                if not heard_speech and now - started > no_speech_timeout and not speech_end.is_set():
+                    logger.info("No command heard.")
+                    if session is not None:
+                        session.close()
+                    return ""
+                if now - started > max_seconds:
+                    break
+                if session is not None and session.error:
+                    logger.warning(f"Streaming STT failed: {session.error}")
+                    session.close()
+                    session = None
         finally:
-            stream.stop_stream()
-            stream.close()
+            pcm = recorder.stop()
 
-    def _listen_and_transcribe(self) -> bool:
-        """
-        Halts wake word listening to record and transcribe user speech.
-        
-        Returns:
-            bool: True if a voice command was successfully parsed, False otherwise.
-        """
-        logger.info("Listening for command...")
         if self.app_state:
-            self.app_state.status = "Listening for command"
-            
-        try:
-            cursor_fx.set_cursor_listening()
-            
-            # Capture speech from default microphone
-            with sr.Microphone() as source:
-                self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                logger.info("Speak now!")
-                audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
-                
-            logger.info("Transcribing audio...")
-            cursor_fx.set_cursor_transcribing()
-            
-            if self.whisper_engine:
-                # Convert captured audio bytes to WAV data and transcribe
-                wav_data = audio.get_wav_data(convert_rate=16000, convert_width=2)
-                text = self.whisper_engine.transcribe_audio_data(wav_data, sample_rate=16000)
-            else:
-                logger.error("No Whisper Engine available.")
-                return False
-                
-            logger.info(f"Transcribed command: {text}")
-            
-            # Restore cursor immediately after transcribing before Brain execution
-            cursor_fx.restore_cursor()
-            
-            if text and text.strip():
-                # Pass command to Brain thread for execution
-                self.brain.process_command(text)
-                return True
-            return False
-            
-        except sr.WaitTimeoutError:
-            logger.info("No speech detected within timeout limit. Returning to wake mode.")
-            return False
-        except sr.UnknownValueError:
-            logger.warning("Whisper engine was unable to extract text from speech.")
-            return False
-        except Exception as e:
-            logger.error(f"Error during audio command transcription: {e}")
-            return False
-        finally:
-            # Safety fallback to ensure the cursor is always restored on timeouts/errors
-            cursor_fx.restore_cursor()
+            self.app_state.status = "Transcribing"
+            self.app_state.notify_event("transcribing", "")
+        text = ""
+        if session is not None:
+            text = session.finish(timeout=float(self.config.get("stt.final_timeout", 3.0)))
+            session.close()
+        if not text:
+            try:
+                text = self.stt.transcribe(pcm)
+            except STTError as e:
+                sound_fx.play_sound("failed")
+                if self.mouth:
+                    self.mouth.speak(str(e))
+                if self.app_state:
+                    self.app_state.notify_event("error", str(e))
+                return ""
+        logger.info(f"Heard: {text!r}")
+        return text.strip()

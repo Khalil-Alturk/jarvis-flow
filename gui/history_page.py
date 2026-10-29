@@ -1,108 +1,95 @@
-"""
-Smart Jarvis - Command History View Page
------------------------------------------
-This module renders a scrollable audit log panel (`HistoryPage`) listing commands
-interpreted, structural actions taken, and execution status outcomes (color-coded green
-for success, red for errors) in reverse-chronological order.
-"""
+"""History page: past commands with their action, reply and per-step results."""
+
+import time
 
 import customtkinter as ctk
-import time
-from datetime import datetime
+
+from gui import theme, ui_thread
+
+MAX_SHOWN = 100
+WRAP = 600
+
 
 class HistoryPage(ctk.CTkFrame):
-    """
-    HistoryPage displays past assistant events inside a scrollable frame.
-    Redraws elements automatically when AppState history updates.
-    """
-    
-    def __init__(self, master, app_state):
-        """
-        Initializes the History page layout.
-        
-        Parameters:
-            master (CTkFrame): Parent frame layout.
-            app_state (AppState): Global status manager.
-        """
+    def __init__(self, master, jarvis):
         super().__init__(master, fg_color="transparent")
-        self.app_state = app_state
-        self.app_state.subscribe(self.update_ui)
-        
+        self.state = jarvis.state
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
-        
-        # --- Header Section ---
-        header_frame = ctk.CTkFrame(self, fg_color="transparent")
-        header_frame.grid(row=0, column=0, padx=30, pady=(30, 10), sticky="ew")
-        header_frame.grid_columnconfigure(0, weight=1)
-        
-        title = ctk.CTkLabel(header_frame, text="Command History", font=ctk.CTkFont(family="Inter", size=28, weight="bold"))
-        title.grid(row=0, column=0, sticky="w")
-        
-        btn_clear = ctk.CTkButton(header_frame, text="Clear", font=ctk.CTkFont(family="Inter", size=14, weight="bold"), width=80, height=40, corner_radius=8, fg_color="transparent", border_width=1, hover_color="#27272A", command=self.clear_history)
-        btn_clear.grid(row=0, column=1, sticky="e")
-        
-        # --- Scrollable Logs List ---
-        self.scrollable_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self.scrollable_frame.grid(row=1, column=0, padx=20, pady=10, sticky="nsew")
-        self.scrollable_frame.grid_columnconfigure(0, weight=1)
-        
-        # Initial populate
-        self.update_ui()
-        
-    def clear_history(self):
-        """
-        Clears the persistent history log in AppState.
-        """
-        self.app_state.clear_history()
-        
-    def update_ui(self):
-        """
-        Schedules a thread-safe UI update.
-        """
-        self.after(0, self._safe_update_ui)
-        
-    def _safe_update_ui(self):
-        """
-        Re-renders log entries, placing the newest actions at the top of the list.
-        """
-        # Delete old visual elements
-        for widget in self.scrollable_frame.winfo_children():
-            widget.destroy()
-            
-        history = self.app_state.history
-        
-        if not history:
-            lbl = ctk.CTkLabel(self.scrollable_frame, text="No history entries yet.", text_color="gray")
-            lbl.grid(row=0, column=0, pady=20)
-            return
-            
-        # Draw cards (newest entries first)
-        for i, entry in enumerate(reversed(history)):
-            frame = ctk.CTkFrame(self.scrollable_frame, fg_color="#27272A", corner_radius=12)
-            frame.grid(row=i, column=0, pady=8, padx=10, sticky="ew")
-            frame.grid_columnconfigure(1, weight=1)
-            
-            # Timestamp formatting
-            dt = datetime.fromtimestamp(entry.get("timestamp", time.time()))
-            time_str = dt.strftime("%H:%M:%S")
-            lbl_time = ctk.CTkLabel(frame, text=time_str, font=ctk.CTkFont(family="Inter", size=12), text_color="gray")
-            lbl_time.grid(row=0, column=0, padx=15, pady=15, sticky="nw")
-            
-            # Action detail entries
-            details_frame = ctk.CTkFrame(frame, fg_color="transparent")
-            details_frame.grid(row=0, column=1, padx=15, pady=15, sticky="ew")
-            
-            lbl_cmd = ctk.CTkLabel(details_frame, text=f"You: {entry.get('command', '')}", font=ctk.CTkFont(family="Inter", size=16, weight="bold"), anchor="w", justify="left")
-            lbl_cmd.pack(fill="x", anchor="w", pady=(0, 5))
-            
-            lbl_action = ctk.CTkLabel(details_frame, text=f"Jarvis: {entry.get('action', '')}", font=ctk.CTkFont(family="Inter", size=14), text_color="#A1A1AA", anchor="w", justify="left")
-            lbl_action.pack(fill="x", anchor="w")
-            
-            # Command results log list
-            results = entry.get("results", [])
-            for res in results:
-                # Color code depending on success or failure outcomes
-                color = "green" if res.get("status") == "success" else "red"
-                lbl_res = ctk.CTkLabel(details_frame, text=f"→ {res.get('action')}", text_color=color, font=ctk.CTkFont(size=11), anchor="w", justify="left")
-                lbl_res.pack(fill="x", anchor="w")
+        self._cards: dict[tuple, ctk.CTkFrame] = {}
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, padx=32, pady=(28, 14), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        theme.page_header(header, "History", "Recent commands and what Jarvis did").grid(row=0, column=0, sticky="w")
+        theme.button(header, "Clear", self._clear, "danger", width=90, height=38).grid(row=0, column=1, sticky="e")
+
+        self.list = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.list.grid(row=1, column=0, padx=24, pady=(0, 20), sticky="nsew")
+        self.list.grid_columnconfigure(0, weight=1)
+
+        self.empty = theme.label(self.list, "No commands yet.", 13, color=theme.TEXT_MUTED)
+        self.empty.pack(pady=40)
+
+        self.state.subscribe(ui_thread.coalesced(self.refresh))
+        self.refresh()
+
+    # ------------------------------------------------------------- refresh
+    @staticmethod
+    def _key(entry: dict) -> tuple:
+        return (entry.get("timestamp"), entry.get("command"), entry.get("action"))
+
+    def refresh(self):
+        """Adds cards for new entries (newest on top) and drops cards no longer in the history."""
+        entries = self.state.history[-MAX_SHOWN:]
+        wanted = {self._key(e) for e in entries}
+        for key in [k for k in self._cards if k not in wanted]:
+            self._cards.pop(key).destroy()
+        for entry in entries:  # oldest first, so each new card lands above the previous ones
+            key = self._key(entry)
+            if key in self._cards:
+                continue
+            card = self._build_card(entry)
+            card.pack(fill="x", pady=6, padx=6, before=self._topmost(exclude=card))
+            self._cards[key] = card
+        if entries:
+            self.empty.pack_forget()
+        elif not self.empty.winfo_ismapped():
+            self.empty.pack(pady=40)
+
+    def _topmost(self, exclude):
+        """The card currently on top (first in pack order), or None when the list is empty."""
+        for widget in self.list.pack_slaves():
+            if widget is not self.empty and widget is not exclude:
+                return widget
+        return None
+
+    def _build_card(self, entry: dict) -> ctk.CTkFrame:
+        card = theme.card(self.list)
+        card.grid_columnconfigure(0, weight=1)
+        stamp = time.strftime("%b %d  %H:%M:%S", time.localtime(entry.get("timestamp") or time.time()))
+        theme.label(card, stamp, 11, True, theme.TEXT_MUTED).grid(row=0, column=0, padx=18, pady=(12, 0), sticky="w")
+        theme.label(card, entry.get("command") or "(empty)", 15, True, wraplength=WRAP,
+                    justify="left").grid(row=1, column=0, padx=18, pady=(2, 0), sticky="w")
+        row = 2
+        action = entry.get("action")
+        if action:
+            theme.label(card, f"Action: {action}", 12, color=theme.CYAN, wraplength=WRAP,
+                        justify="left").grid(row=row, column=0, padx=18, pady=(4, 0), sticky="w")
+            row += 1
+        reply = entry.get("reply")
+        if reply:
+            theme.label(card, reply, 13, color=theme.TEXT_DIM, wraplength=WRAP,
+                        justify="left").grid(row=row, column=0, padx=18, pady=(4, 0), sticky="w")
+            row += 1
+        for result in entry.get("results") or []:
+            ok = result.get("status") == "success"
+            theme.label(card, ("✓  " if ok else "✕  ") + str(result.get("action", "")), 12,
+                        color=theme.GREEN if ok else theme.RED, wraplength=WRAP,
+                        justify="left").grid(row=row, column=0, padx=18, pady=(2, 0), sticky="w")
+            row += 1
+        ctk.CTkFrame(card, height=8, fg_color="transparent").grid(row=row, column=0)
+        return card
+
+    def _clear(self):
+        self.state.clear_history()

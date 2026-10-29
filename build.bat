@@ -1,58 +1,55 @@
 @echo off
+setlocal
+cd /d "%~dp0"
+title Smart Jarvis - Build
+
 echo ===================================================
-echo Jarvis Flow Standalone EXE Builder
+echo Smart Jarvis - Windows executable build
 echo ===================================================
 echo.
 
-:: Check if PyInstaller is installed, if not install it
-python -m pip show pyinstaller >nul 2>&1
-if %errorlevel% neq 0 (
-    echo PyInstaller is not installed. Installing it now...
-    python -m pip install pyinstaller
-    if %errorlevel% neq 0 (
-        echo Failed to install PyInstaller. Please make sure Python is in your PATH.
-        pause
-        exit /b 1
+where python >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] Python was not found on PATH.
+    goto :fail
+)
+
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] Python 3.10 or newer is required. Found:
+    python --version
+    goto :fail
+)
+
+python -m PyInstaller --version >nul 2>nul
+if errorlevel 1 (
+    echo [*] PyInstaller is not installed. Installing requirements-dev.txt...
+    python -m pip install -r requirements-dev.txt
+    if errorlevel 1 (
+        echo [ERROR] Installing requirements-dev.txt failed.
+        goto :fail
     )
 )
 
+echo [*] Building (this takes a few minutes)...
 echo.
-echo Building Standalone Executable (this may take a few minutes)...
-echo.
-
-:: Build the executable
-:: --noconsole hides the command prompt window when the GUI is running.
-:: We bundle the config, jarviss sound effects, gui, and core directories.
-pyinstaller --noconsole --name="JarvisFlow" ^
-    --add-data "config;config" ^
-    --add-data "jarviss sound effects;jarviss sound effects" ^
-    --add-data "gui;gui" ^
-    --add-data "core;core" ^
-    main.py
-
-if %errorlevel% neq 0 (
+python build_exe.py %*
+if errorlevel 1 (
     echo.
-    echo Build FAILED! Please check the output logs above.
-    pause
-    exit /b 1
+    echo [ERROR] Build failed. Check the output above.
+    goto :fail
 )
 
 echo.
-echo ===================================================
-echo Build Successful!
-echo ===================================================
-echo The standalone app is located at: dist\JarvisFlow\
-echo You can run it by opening: dist\JarvisFlow\JarvisFlow.exe
+echo [OK] Build finished. The Executable path is shown above.
+echo      For the default folder build, zip the whole dist\SmartJarvis folder to share it.
 echo.
-echo To distribute it, zip the entire 'dist\JarvisFlow' directory.
-echo.
-echo ===================================================
-echo How to add this to your GitHub repository:
-echo 1. Go to your GitHub page: https://github.com/Khalil-Alturk/jarvis-flow
-echo 2. Click on "Releases" on the right sidebar.
-echo 3. Click "Draft a new release".
-echo 4. Name your version (e.g., v1.0.0) and write a title/description.
-echo 5. Drag and drop the zipped 'dist\JarvisFlow.zip' into the "Attach binaries" box.
-echo 6. Click "Publish release".
-echo ===================================================
 pause
+endlocal
+exit /b 0
+
+:fail
+echo.
+pause
+endlocal
+exit /b 1

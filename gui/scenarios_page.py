@@ -1,121 +1,103 @@
-"""
-Smart Jarvis - Custom Scenarios List Page
------------------------------------------
-This module renders the custom scenarios registry view (`ScenariosPage`).
-It lists all custom automation macros, displays trigger phrases and titles,
-and supports opening the Scenario Editor to add, modify, or delete scenarios.
-"""
+"""Scenarios page: list, enable/disable, edit and delete voice-triggered macros."""
 
 import customtkinter as ctk
-import uuid
+
+from gui import theme
+from gui.scenario_editor import ScenarioEditor
+
 
 class ScenariosPage(ctk.CTkFrame):
-    """
-    ScenariosPage provides a list of custom scenarios loaded from configurations.
-    Enables users to manage macros visually.
-    """
-    
-    def __init__(self, master, scenario_manager):
-        """
-        Initializes the Scenarios page layout.
-        
-        Parameters:
-            master (CTkFrame): Parent frame layout.
-            scenario_manager (ScenarioManager): Custom macros database controller.
-        """
+    def __init__(self, master, jarvis):
         super().__init__(master, fg_color="transparent")
-        self.scenario_manager = scenario_manager
-        
+        self.manager = jarvis.scenarios
+        self._confirm_delete = None
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
-        
-        # --- Header Section ---
-        header_frame = ctk.CTkFrame(self, fg_color="transparent")
-        header_frame.grid(row=0, column=0, padx=30, pady=(30, 10), sticky="ew")
-        header_frame.grid_columnconfigure(0, weight=1)
-        
-        title = ctk.CTkLabel(header_frame, text="Custom Scenarios", font=ctk.CTkFont(family="Inter", size=28, weight="bold"))
-        title.grid(row=0, column=0, sticky="w")
-        
-        btn_add = ctk.CTkButton(header_frame, text="+ Add Scenario", font=ctk.CTkFont(family="Inter", size=14, weight="bold"), width=140, height=40, corner_radius=8, command=self.add_scenario)
-        btn_add.grid(row=0, column=1, sticky="e")
-        
-        # --- Scrollable List Section ---
-        self.scrollable_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self.scrollable_frame.grid(row=1, column=0, padx=20, pady=10, sticky="nsew")
-        self.scrollable_frame.grid_columnconfigure(0, weight=1)
-        
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, padx=32, pady=(28, 14), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        theme.page_header(header, "Scenarios", "Run several actions with one spoken phrase").grid(row=0, column=0,
+                                                                                                 sticky="w")
+        theme.button(header, "+ New Scenario", self.add_scenario, "primary", width=150, height=40).grid(row=0, column=1)
+
+        self.list = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.list.grid(row=1, column=0, padx=24, pady=(0, 20), sticky="nsew")
+        self.list.grid_columnconfigure(0, weight=1)
         self.refresh_list()
-        
+
+    def on_show(self):
+        self.manager.load()
+        self.refresh_list()
+
     def refresh_list(self):
-        """
-        Clears the listed elements and re-draws updated scenario lists from settings.
-        """
-        for widget in self.scrollable_frame.winfo_children():
+        for widget in self.list.winfo_children():
             widget.destroy()
-            
-        scenarios = self.scenario_manager.scenarios
+        scenarios = self.manager.scenarios
         if not scenarios:
-            lbl = ctk.CTkLabel(self.scrollable_frame, text="No scenarios defined.", text_color="gray")
-            lbl.grid(row=0, column=0, pady=20)
+            box = theme.card(self.list)
+            box.grid(row=0, column=0, padx=6, pady=20, sticky="ew")
+            theme.label(box, "No scenarios yet. Click '+ New Scenario' to create one.", 13,
+                        color=theme.TEXT_MUTED).pack(pady=36)
             return
-            
-        # Draw each scenario card block
         for i, scenario in enumerate(scenarios):
-            frame = ctk.CTkFrame(self.scrollable_frame, fg_color="#2A2A35", corner_radius=12)
-            frame.grid(row=i, column=0, pady=8, padx=10, sticky="ew")
-            frame.grid_columnconfigure(1, weight=1)
-            
-            # Scenario details sub-panel
-            details_frame = ctk.CTkFrame(frame, fg_color="transparent")
-            details_frame.grid(row=0, column=1, padx=20, pady=15, sticky="ew")
-            
-            name = scenario.get("name", "Unnamed Scenario")
-            trigger = scenario.get("trigger", "No trigger phrase defined")
-            
-            lbl_name = ctk.CTkLabel(details_frame, text=name, font=ctk.CTkFont(family="Inter", size=18, weight="bold"), anchor="w")
-            lbl_name.pack(fill="x", anchor="w")
-            
-            lbl_trigger = ctk.CTkLabel(details_frame, text=f"Trigger: '{trigger}'", font=ctk.CTkFont(family="Inter", size=14), text_color="gray", anchor="w")
-            lbl_trigger.pack(fill="x", anchor="w", pady=(5, 0))
-            
-            # Action button controls (Edit, Delete)
-            btn_frame = ctk.CTkFrame(frame, fg_color="transparent")
-            btn_frame.grid(row=0, column=2, padx=20, pady=15)
-            
-            btn_font = ctk.CTkFont(family="Inter", size=14, weight="bold")
-            btn_edit = ctk.CTkButton(btn_frame, text="Edit", width=70, height=35, corner_radius=6, font=btn_font, command=lambda s=scenario: self.edit_scenario(s))
-            btn_edit.pack(side="left", padx=5)
-            
-            btn_delete = ctk.CTkButton(btn_frame, text="Delete", width=70, height=35, corner_radius=6, font=btn_font, fg_color="#EF4444", hover_color="#B91C1C", 
-                                       command=lambda s=scenario: self.delete_scenario(s))
-            btn_delete.pack(side="left", padx=5)
-            
-    def delete_scenario(self, scenario):
-        """
-        Deletes a scenario and updates scenarios.json config on disk.
-        
-        Parameters:
-            scenario (dict): The target scenario dictionary to delete.
-        """
-        self.scenario_manager.scenarios.remove(scenario)
-        self.scenario_manager.save()
+            self._build_card(i, scenario)
+
+    def _build_card(self, row: int, scenario: dict):
+        card = theme.card(self.list)
+        card.grid(row=row, column=0, padx=6, pady=6, sticky="ew")
+        card.grid_columnconfigure(0, weight=1)
+
+        info = ctk.CTkFrame(card, fg_color="transparent")
+        info.grid(row=0, column=0, padx=20, pady=16, sticky="ew")
+        theme.label(info, scenario.get("name") or "Unnamed scenario", 17, True).pack(fill="x")
+        badges = ctk.CTkFrame(info, fg_color="transparent")
+        badges.pack(fill="x", pady=(6, 0))
+        steps = scenario.get("steps", [])
+        for text, color in ((f"Trigger: \"{scenario.get('trigger', '')}\"", theme.TEXT_DIM),
+                            (f"{len(steps)} step{'s' if len(steps) != 1 else ''}", theme.CYAN)):
+            ctk.CTkLabel(badges, text=text, font=theme.font(12), fg_color=theme.PANEL, text_color=color,
+                         corner_radius=6, padx=8, pady=2).pack(side="left", padx=(0, 8))
+
+        controls = ctk.CTkFrame(card, fg_color="transparent")
+        controls.grid(row=0, column=1, padx=16, pady=16)
+        enabled = ctk.BooleanVar(value=bool(scenario.get("enabled", True)))
+        theme.switch(controls, "Enabled", variable=enabled, width=90,
+                     command=lambda s=scenario, v=enabled: self._set_enabled(s, v.get())).pack(side="left", padx=8)
+        theme.button(controls, "Edit", lambda s=scenario: self.edit_scenario(s), "secondary", width=72).pack(
+            side="left", padx=4)
+        delete = theme.button(controls, "Delete", None, "danger", width=84)
+        delete.configure(command=lambda s=scenario, b=delete: self._delete(s, b))
+        delete.pack(side="left", padx=4)
+
+    # ------------------------------------------------------------- actions
+    def _set_enabled(self, scenario: dict, value: bool):
+        scenario["enabled"] = bool(value)
+        self.manager.save()
+
+    def _delete(self, scenario: dict, button):
+        """Two-step delete: the first click arms the button, the second removes the scenario."""
+        if self._confirm_delete is not scenario:
+            self._confirm_delete = scenario
+            button.configure(text="Confirm?")
+            button.after(3000, lambda: self._disarm(scenario, button))
+            return
+        self._confirm_delete = None
+        if scenario in self.manager.scenarios:
+            self.manager.scenarios.remove(scenario)
+            self.manager.save()
         self.refresh_list()
-        
+
+    def _disarm(self, scenario: dict, button):
+        if self._confirm_delete is scenario:
+            self._confirm_delete = None
+        try:
+            button.configure(text="Delete")
+        except Exception:
+            pass  # card was rebuilt
+
     def add_scenario(self):
-        """
-        Opens the ScenarioEditor popup window to construct a new scenario.
-        """
-        from gui.scenario_editor import ScenarioEditor
-        # winfo_toplevel gets the root window so modal can block interaction correctly
-        ScenarioEditor(self.winfo_toplevel(), self.scenario_manager, on_save=self.refresh_list)
-            
-    def edit_scenario(self, scenario):
-        """
-        Opens the ScenarioEditor popup containing fields filled with the selected scenario.
-        
-        Parameters:
-            scenario (dict): The scenario config loaded into the editor.
-        """
-        from gui.scenario_editor import ScenarioEditor
-        ScenarioEditor(self.winfo_toplevel(), self.scenario_manager, scenario=scenario, on_save=self.refresh_list)
+        ScenarioEditor(self.winfo_toplevel(), self.manager, on_save=self.refresh_list)
+
+    def edit_scenario(self, scenario: dict):
+        ScenarioEditor(self.winfo_toplevel(), self.manager, scenario=scenario, on_save=self.refresh_list)

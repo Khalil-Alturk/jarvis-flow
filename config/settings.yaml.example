@@ -1,24 +1,70 @@
-llm:
-  api_key: ''
-  model: gemini-3.1-flash-lite
-  provider: gemini
+# Smart Jarvis settings - reference copy
+#
+# The app reads and writes config/settings.yaml (git-ignored). You do not need to
+# create it by hand: change values in the Settings page and the app saves them.
+# Copy this file to config/settings.yaml only if you prefer editing YAML directly.
+# Any key you leave out uses the default shown below.
+#
+# Keep secrets out of version control. The API keys below are empty on purpose.
+# GEMINI_API_KEY and DEEPGRAM_API_KEY are also read from the environment or from
+# config/.env, so you can keep them there instead.
+
+gemini:
+  api_key: ""                              # Google AI Studio key: https://aistudio.google.com/apikey
+
+assistant:
+  name: Jarvis                             # the name the assistant uses for itself
+  model: gemini-3.6-flash                  # model for voice and typed commands
+  fallback_model: gemini-3.5-flash-lite    # used when the main model keeps failing, e.g. rate limits (429)
+  vision_model: gemini-3.6-flash           # model for look_at_screen and click_on_screen
+  request_timeout: 15.0                    # seconds to wait per request before retrying or falling back
+  thinking_level: minimal                  # Gemini thinking level (default minimal)
+  extra_instructions: ""                   # extra text added to the system prompt, e.g. "Keep answers short."
+  max_history_turns: 12                    # earlier exchanges sent along as conversation context
+  speak_responses: true                    # speak replies aloud; false keeps replies on screen only
+
+stt:
+  provider: gemini                         # gemini | deepgram
+  gemini_live_model: gemini-3.5-transcribe-live   # streaming transcription (wake word commands and dictation)
+  gemini_batch_model: gemini-3.5-transcribe       # whole-clip transcription, used as a fallback; supports custom vocabulary
+  deepgram_api_key: ""                     # only needed when provider is deepgram
+  deepgram_model: nova-3                   # Deepgram model (deepgram provider only)
+  language: auto                           # "auto" or a BCP-47 code such as "en-US" or "ar-SA"
+  final_timeout: 3.0                       # seconds to wait for the last words once you stop speaking
+
+tts:
+  provider: windows                        # windows (offline Windows voices) | gemini (neural voices, uses the API) | none
+  gemini_model: gemini-3.8-flash-lite-tts  # used when provider is gemini
+  gemini_voice: Kore                       # Gemini voice name, used when provider is gemini
+  windows_voice: ""                        # empty = system default; or the name of an installed Windows voice
+  rate: 0                                  # Windows voice speed, -10 (slowest) to 10 (fastest)
+  volume: 100                              # 0 to 100
+
+audio:
+  microphone: "Default (System Standard)"  # input device name, as listed in Settings
+
+wake_word:
+  enabled: true                            # say "Hey Jarvis" to start a command
+  model: hey_jarvis                        # openWakeWord model name
+  threshold: 0.5                           # 0 to 1; higher means fewer false triggers and more misses
+  no_speech_timeout: 6.0                   # seconds to wait for a command after the wake word
+  max_command_seconds: 20.0                # longest single command
+
+dictation:
+  enabled: true                            # push-to-talk dictation on or off
+  hotkey: ctrl+alt                         # hold to dictate. Parts: ctrl, alt, shift, win, right_ctrl, right_alt, f1-f24, single keys
+  formatting: instant                      # instant (local cleanup, no extra request) | smart (Gemini rewrites the text)
+  style: prose                             # prose | code | custom (which prompt smart formatting uses)
+  transcribe_mode: smart                   # smart | verbatim (mode for the Gemini batch transcription)
+  # Smart-formatting prompts. Leave these commented out to use the built-in prompts,
+  # which get improved in new releases.
+  # prose_prompt: "..."
+  # code_prompt: "..."
+  # custom_prompt: "..."
+  dictionary: {}                           # replacements applied to every dictation, e.g. { chatbot: chatwoot }
+  dictionary_disabled: {}                  # entries the app parked because they looked like bad corrections; review, then delete
+  learn_corrections: true                  # learn word fixes you make by hand in the text field within 15 seconds
+  restore_clipboard: true                  # put back what was on the clipboard after pasting
+
 memory:
-  enabled: true
-  provider: mem0
-system:
-  listening_mode: continuous
-  wake_word: hey_jarvis
-whisper:
-  auto_dictionary_learning: true
-  custom_dictionary:
-    Zac: Zack
-    zat: zack
-    chatbot: chatwoot
-  deepgram_api_key: ''
-  dictation_mode: Prose
-  languages:
-  - english
-  mode: openai_api
-  model: base
-  openai_api_key: ''
-  smart_dictation_enabled: false
+  enabled: true                            # use the facts saved with "remember ..." (stored in config/memory.json)

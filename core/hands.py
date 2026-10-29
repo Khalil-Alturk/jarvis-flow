@@ -1,317 +1,331 @@
 """
-Smart Jarvis - Hands (OS Automation Engine)
--------------------------------------------
-This module implements the OS automation operations of Jarvis. It interprets
-structured intents from the Brain (LLM) and executes them using Windows APIs,
-pywinauto, PyAutoGUI, or WebSocket commands sent to the active Chrome extension.
+Smart Jarvis - Hands (Windows automation)
+-----------------------------------------
+Low-level OS actions used by the assistant's tools and by dictation:
+launching apps, managing windows, media keys, typing/pasting text, hotkeys.
+
+App launching resolves names against a small alias table, then against every
+Start Menu shortcut (so any installed app can be opened by name), then
+falls back to the shell. Each method returns a short result string or raises
+`ActionError` with a message that can be read back to the user.
 """
 
+import difflib
+import glob
 import logging
-import subprocess
 import os
+import subprocess
+import threading
+import time
 import webbrowser
-import pywinauto
-from pywinauto.keyboard import send_keys
 
 logger = logging.getLogger(__name__)
 
+
+class ActionError(Exception):
+    """An OS action that could not be completed; the message is user-facing."""
+
+
+# Spoken name -> shell target. Shortcut search covers everything else.
+APP_ALIASES = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "paint": "mspaint.exe",
+    "task manager": "taskmgr.exe",
+    "command prompt": "cmd.exe",
+    "cmd": "cmd.exe",
+    "terminal": "wt.exe",
+    "windows terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "clock": "ms-clock:",
+    "alarms": "ms-clock:",
+    "camera": "microsoft.windows.camera:",
+    "store": "ms-windows-store:",
+    "microsoft store": "ms-windows-store:",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "vs code": "code",
+    "vscode": "code",
+    "visual studio code": "code",
+    "spotify": "spotify:",
+}
+
+MEDIA_KEYS = {
+    "play_pause": 0xB3,
+    "next": 0xB0,
+    "previous": 0xB1,
+    "stop": 0xB2,
+    "volume_up": 0xAF,
+    "volume_down": 0xAE,
+    "mute": 0xAD,
+}
+
+VK_NAMES = {
+    "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B,
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09, "space": 0x20,
+    "backspace": 0x08, "delete": 0x2E, "del": 0x2E, "insert": 0x2D, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "printscreen": 0x2C, "capslock": 0x14,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+}
+
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+
+
+def _key(vk: int, up: bool = False, extended: bool = False):
+    import ctypes
+
+    flags = (_KEYEVENTF_KEYUP if up else 0) | (_KEYEVENTF_EXTENDEDKEY if extended else 0)
+    ctypes.windll.user32.keybd_event(vk, 0, flags, 0)
+
+
+def mask_alt():
+    """Taps unassigned VK 0xE8 so a pending Alt release doesn't activate menus/keytips."""
+    _key(0xE8)
+    _key(0xE8, up=True)
+
+
 class Hands:
-    """
-    Hands drives keyboard simulations, mouse movement, window state controls,
-    and coordinates actions with the browser helper bridge.
-    """
-    
-    def __init__(self, timer_manager=None):
-        """
-        Initializes the Hands automation controller.
-        
-        Parameters:
-            timer_manager (TimerManager): Optional timer manager for background timers/alarms.
-        """
-        self.timer_manager = timer_manager
-        logger.info("Hands initialized. Ready for OS automation.")
+    def __init__(self):
+        self._shortcuts: dict[str, str] | None = None
+        self._shortcuts_lock = threading.Lock()
+        threading.Thread(target=self._index_shortcuts, daemon=True).start()
 
-    def execute_intent(self, intent: dict) -> bool:
-        """
-        Interprets a JSON intent dictionary and dispatches it to specific OS automation methods.
-        
-        Parameters:
-            intent (dict): The target actions/parameters (e.g. {'action': 'media_control', 'command': 'pause'}).
-            
-        Returns:
-            bool: True if the operation succeeded/handled natively, False otherwise.
-        """
-        # Ensure COM is initialized for the current thread for pywinauto's UIA backend
+    # ------------------------------------------------------------- apps
+    def _index_shortcuts(self) -> dict[str, str]:
+        with self._shortcuts_lock:
+            if self._shortcuts is not None:
+                return self._shortcuts
+            roots = [
+                os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+                os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+                os.path.join(os.path.expanduser("~"), "Desktop"),
+            ]
+            found = {}
+            for root in roots:
+                for path in glob.glob(os.path.join(root, "**", "*.lnk"), recursive=True):
+                    name = os.path.splitext(os.path.basename(path))[0].lower()
+                    if "uninstall" in name or "readme" in name:
+                        continue
+                    found.setdefault(name, path)
+            self._shortcuts = found
+            logger.debug(f"Indexed {len(found)} Start Menu shortcuts.")
+            return found
+
+    def find_app(self, name: str) -> str | None:
+        """Resolves a spoken app name to a launch target (alias, shortcut path or None)."""
+        key = name.lower().strip().removesuffix(".exe")
+        if key in APP_ALIASES:
+            return APP_ALIASES[key]
+        shortcuts = self._index_shortcuts()
+        if key in shortcuts:
+            return shortcuts[key]
+        starts = [n for n in shortcuts if n.startswith(key)]
+        if starts:
+            return shortcuts[min(starts, key=len)]
+        contains = [n for n in shortcuts if key in n]
+        if contains:
+            return shortcuts[min(contains, key=len)]
+        close = difflib.get_close_matches(key, list(shortcuts), n=1, cutoff=0.75)
+        return shortcuts[close[0]] if close else None
+
+    def open_app(self, name: str) -> str:
+        if not name or not name.strip():
+            raise ActionError("No application name was given.")
+        if self.focus_window(name, quiet=True):
+            return f"Switched to {name}."
+        target = self.find_app(name)
+        if target is None:
+            raise ActionError(f"I couldn't find an app called {name}.")
         try:
-            import pythoncom
-            pythoncom.CoInitialize()
-        except Exception:
-            pass
-            
-        logger.info(f"Executing intent: {intent}")
-        action = intent.get("action")
-        
-        # Route actions to the WebSocket Chrome helper extension
-        if action == "browser_extension":
-            from core.server import send_browser_action
-            send_browser_action(intent)
-            return True
-            
-        # Timers and Alarms
-        if action in ["timer", "alarm"]:
-            return self._handle_timer(intent)
-            
-        # Native media key commands
-        if action == "media_control":
-            return self._handle_media_control(intent)
-        # Launching desktop/web apps
-        elif action == "open_app":
-            return self._handle_open_app(intent)
-        # Minimize, maximize, close window operations
-        elif action == "system_control":
-            return self._handle_system_control(intent)
-        else:
-            logger.warning(f"Unknown intent action: {action}")
-            return False
+            if target.endswith(":") or target.endswith(".lnk"):
+                os.startfile(target)
+            else:
+                subprocess.Popen(f'start "" "{target}"', shell=True)
+        except OSError as e:
+            raise ActionError(f"Windows couldn't start {name}: {e.strerror or e}")
+        logger.info(f"Launched '{name}' via {target}")
+        return f"Opened {name}."
 
-    def _handle_timer(self, intent: dict) -> bool:
-        """
-        Handles timer and alarm actions by invoking the native Windows Clock application
-        (ms-clock:timer or ms-clock:alarm) and tracking background expiry alerts for state awareness.
-        """
-        action = intent.get("action")
-        command = intent.get("command", "start").lower()
-        target = intent.get("target", "")
-        is_alarm = (action == "alarm" or command == "alarm")
-        
-        # 1. Launch native Windows Clock / Alarms app protocol
-        protocol = "ms-clock:alarm" if is_alarm else "ms-clock:timer"
-        try:
-            logger.info(f"Opening native Windows Clock app via protocol URI: {protocol}")
-            os.system(f"start {protocol}")
-        except Exception as win_err:
-            logger.warning(f"Failed to launch native Windows Clock app: {win_err}")
+    def open_url(self, url: str) -> str:
+        url = url.strip()
+        if not url:
+            raise ActionError("No address was given.")
+        if "://" not in url:
+            url = "https://" + url
+        if not url.lower().startswith(("http://", "https://")):
+            raise ActionError("Only web addresses can be opened.")
+        webbrowser.open(url)
+        return f"Opened {url}."
 
-        # 2. Track background status in timer_manager so Jarvis stays aware of timers
-        if self.timer_manager:
-            if command in ["start", "set", "create", "alarm"]:
-                try:
-                    duration = float(intent.get("duration", 0))
-                    if duration > 0:
-                        self.timer_manager.start_timer(duration=duration, label=target, is_alarm=is_alarm)
-                except Exception as e:
-                    logger.error(f"Failed to start background timer tracking: {e}")
-            elif command in ["cancel", "stop", "delete"]:
-                self.timer_manager.cancel_timer(target)
-            elif command in ["list", "show", "check"]:
-                self.timer_manager.list_timers()
+    # ---------------------------------------------------------- windows
+    @staticmethod
+    def _visible_windows() -> list[tuple[int, str]]:
+        import win32gui
 
-        return True
-            
-    def _handle_media_control(self, intent: dict) -> bool:
-        """
-        Sends system-level media keys (play, pause, next, volume adjustments) using Win32 API.
-        
-        Parameters:
-            intent (dict): Contains the volume/playback command value.
-            
-        Returns:
-            bool: True if command is supported and sent, False otherwise.
-        """
-        command = intent.get('command', '').lower()
-        target = intent.get('target', '').lower()
-        logger.info(f"Simulating media control for {target}: {command}")
-        
+        windows = []
+
+        def collect(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd).strip()
+                if title and title not in ("Program Manager", "Windows Input Experience"):
+                    windows.append((hwnd, title))
+
+        win32gui.EnumWindows(collect, None)
+        return windows
+
+    def _match_window(self, query: str) -> tuple[int, str] | None:
+        query = query.lower().strip()
+        windows = self._visible_windows()
+        for hwnd, title in windows:  # EnumWindows is in z-order, so the first match is the most recent
+            if query in title.lower():
+                return hwnd, title
+        close = difflib.get_close_matches(query, [t.lower() for _, t in windows], n=1, cutoff=0.6)
+        if close:
+            return next((h, t) for h, t in windows if t.lower() == close[0])
+        return None
+
+    @staticmethod
+    def _bring_to_front(hwnd: int):
         import ctypes
-        KEYEVENTF_EXTENDEDKEY = 0x0001
-        KEYEVENTF_KEYUP = 0x0002
-        
-        # Windows virtual key codes for system media events
-        VK_MEDIA_PLAY_PAUSE = 0xB3
-        VK_MEDIA_NEXT_TRACK = 0xB0
-        VK_MEDIA_PREV_TRACK = 0xB1
-        VK_VOLUME_UP = 0xAF
-        VK_VOLUME_DOWN = 0xAE
-        VK_VOLUME_MUTE = 0xAD
-        
-        key_map = {
-            "pause": VK_MEDIA_PLAY_PAUSE,
-            "play": VK_MEDIA_PLAY_PAUSE,
-            "toggle": VK_MEDIA_PLAY_PAUSE,
-            "next": VK_MEDIA_NEXT_TRACK,
-            "previous": VK_MEDIA_PREV_TRACK,
-            "volume up": VK_VOLUME_UP,
-            "louder": VK_VOLUME_UP,
-            "volume down": VK_VOLUME_DOWN,
-            "quieter": VK_VOLUME_DOWN,
-            "mute": VK_VOLUME_MUTE,
-        }
-        
-        vk = key_map.get(command)
-        if vk:
-            # Simulate key down and key up via Win32 user32.keybd_event
-            ctypes.windll.user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0)
-            ctypes.windll.user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
-            return True
+
+        import win32con
+        import win32gui
+
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        # A synthetic Alt press lifts Windows' foreground-lock for this process; the
+        # masked tap (0xE8) stops that Alt from activating the target's menu bar.
+        _key(0x12)
+        mask_alt()
+        _key(0x12, up=True)
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+
+    def focus_window(self, query: str, quiet: bool = False) -> str | None:
+        match = self._match_window(query)
+        if not match:
+            if quiet:
+                return None
+            raise ActionError(f"No open window matches {query}.")
+        self._bring_to_front(match[0])
+        return f"Switched to {match[1]}."
+
+    def window_action(self, action: str, query: str = "") -> str:
+        import win32con
+        import win32gui
+
+        if query:
+            match = self._match_window(query)
+            if not match:
+                raise ActionError(f"No open window matches {query}.")
+            hwnd, title = match
         else:
-            logger.warning(f"Unsupported media command: {command}")
-            return False
+            hwnd = win32gui.GetForegroundWindow()
+            title = win32gui.GetWindowText(hwnd) or "the active window"
 
-    def _handle_system_control(self, intent: dict) -> bool:
-        """
-        Controls window states (minimize, maximize, close) using pywinauto Desktop wrappers.
-        
-        Parameters:
-            intent (dict): Target window keyword and state commands.
-            
-        Returns:
-            bool: True if target window is found and command is successfully issued, False otherwise.
-        """
-        target = intent.get('target', '').lower()
-        command = intent.get('command', '').lower()
-        
-        if not target:
-            return False
-        
-        try:
-            from pywinauto import Desktop
-            # Retrieve active desktop windows using UIA backend
-            windows = Desktop(backend="uia").windows()
-            
-            for w in windows:
-                title = w.window_text().lower()
-                if not title:
-                    continue
-                if target in title:
-                    logger.info(f"System control: '{command}' on window '{title}'")
-                    if command == "minimize":
-                        w.minimize()
-                    elif command == "maximize":
-                        w.maximize()
-                    elif command == "close":
-                        w.close()
-                    else:
-                        logger.warning(f"Unknown system command: {command}")
-                        return False
-                    return True
-            
-            logger.warning(f"No window found matching title: {target}")
-            return False
-        except Exception as e:
-            logger.error(f"System control operation failed: {e}")
-            return False
-
-    def _focus_active_window(self, target: str) -> bool:
-        """
-        Searches active windows using pywinauto, bringing the matching one to the front if found.
-        
-        Parameters:
-            target (str): Substring search key matching the window title.
-            
-        Returns:
-            bool: True if window found and focused, False otherwise.
-        """
-        try:
-            from pywinauto import Desktop
-            logger.info(f"Checking for active window matching: {target}")
-            
-            windows = Desktop(backend="uia").windows()
-            for w in windows:
-                title = w.window_text().lower()
-                # Ignore system background layers
-                if not title or title in ["program manager", "settings"]:
-                    continue
-                    
-                if target in title:
-                    logger.info(f"Found active window: '{title}'. Bringing to foreground.")
-                    try:
-                        w.set_focus()
-                        return True
-                    except Exception as focus_err:
-                        logger.warning(f"Failed to focus window '{title}': {focus_err}")
-            
-            logger.info(f"No active window found for: {target}")
-            return False
-        except Exception as e:
-            logger.error(f"Error locating/focusing active windows: {e}")
-            return False
-
-    def _handle_open_app(self, intent: dict) -> bool:
-        """
-        Launches desktop apps or navigates browsers to specific URLs.
-        
-        Parameters:
-            intent (dict): Target application identifier and path commands.
-            
-        Returns:
-            bool: True if launched or navigated successfully, False otherwise.
-        """
-        target = intent.get('target', '').lower()
-        command = intent.get('command', '').lower()
-        if not target:
-            return False
-        
-        # 0. Smart URL navigation routing
-        if command.startswith('http://') or command.startswith('https://') or '.com' in command or '.org' in command:
-            url = command if command.startswith('http') else f'https://{command}'
-            
-            # If the target browser window is already open, navigate in place via WebSocket
-            if self._focus_active_window(target):
-                from core.server import send_browser_action
-                logger.info(f"Navigating browser via extension socket: {url}")
-                send_browser_action({
-                    "action": "browser_extension",
-                    "command": f"window.location.href = '{url}';"
-                })
-                return True
-            
-            # Otherwise, boot up browser program with URL directly
-            logger.info(f"Launching browser with URL: {url}")
-            import webbrowser
-            webbrowser.open(url)
-            return True
-            
-        # 1. Bring window to front if application is already running
-        if self._focus_active_window(target):
-            return True
-            
-        # 2. Native execution fallback
-        logger.info(f"Opening application natively: {target}")
-        if "calc" in target:
-            subprocess.Popen("calc.exe")
-            return True
-        elif "notepad" in target:
-            subprocess.Popen("notepad.exe")
-            return True
-        elif "chrome" in target:
-            os.system("start chrome")
-            return True
-        elif "brave" in target:
-            os.system("start brave")
-            return True
-        elif "edge" in target:
-            os.system("start msedge")
-            return True
-        elif "clock" in target or "timer" in target or "alarm" in target:
-            os.system("start ms-clock:")
-            return True
+        action = action.lower()
+        if action == "minimize":
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+        elif action == "maximize":
+            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+        elif action == "restore":
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        elif action == "close":
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        elif action == "focus":
+            self._bring_to_front(hwnd)
         else:
-            logger.warning(f"No native launching instructions for app: {target}")
-            return False
+            raise ActionError(f"Unknown window action {action}.")
+        done = {"minimize": "Minimized", "maximize": "Maximized", "restore": "Restored",
+                "close": "Closed", "focus": "Switched to"}[action]
+        return f"{done} {title}."
 
-    def click_at(self, x: int, y: int, double_click: bool = True):
+    def list_windows(self) -> list[str]:
+        return [title for _, title in self._visible_windows()][:30]
+
+    # ------------------------------------------------------------ input
+    def media_key(self, action: str, times: int = 1) -> str:
+        vk = MEDIA_KEYS.get(action)
+        if vk is None:
+            raise ActionError(f"Unknown media action {action}.")
+        for _ in range(max(1, min(int(times), 50))):
+            _key(vk, extended=True)
+            _key(vk, up=True, extended=True)
+        return "Done."
+
+    def press_keys(self, combo: str) -> str:
+        """Presses a combination such as 'ctrl+shift+t' or 'alt+f4'."""
+        names = [p.strip().lower() for p in combo.replace(" ", "").split("+") if p.strip()]
+        codes = []
+        for name in names:
+            if name in VK_NAMES:
+                codes.append(VK_NAMES[name])
+            elif len(name) == 1 and name.isalnum():
+                codes.append(ord(name.upper()))
+            else:
+                raise ActionError(f"Unknown key {name}.")
+        for vk in codes:
+            _key(vk)
+        for vk in reversed(codes):
+            _key(vk, up=True)
+        return f"Pressed {combo}."
+
+    @staticmethod
+    def release_modifiers():
         """
-        Moves the mouse cursor to specific coordinates and clicks. Used by Gemini visual fallbacks.
-        
-        Parameters:
-            x (int): Horizontal pixel coordinate.
-            y (int): Vertical pixel coordinate.
-            double_click (bool): True to simulate double click, False for single click.
+        Releases Ctrl/Alt/Shift so a still-held hotkey doesn't combine with injected keys.
+
+        A bare Alt key-up activates the target app's menu bar, so an unassigned
+        virtual key (0xE8, the "menu mask" key AutoHotkey uses) is tapped first.
+        The Windows key is never touched: a stray Win key-up opens the Start menu
+        and steals the paste.
         """
+        mask_alt()
+        for vk in (0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1):
+            _key(vk, up=True)
+
+    def paste_text(self, text: str, restore_clipboard: bool = True) -> str:
+        """Pastes `text` into the focused control, preserving the user's clipboard."""
+        import pyperclip
+
+        try:
+            previous = pyperclip.paste()
+        except Exception:
+            previous = None
+        pyperclip.copy(text)
+        self.release_modifiers()
+        time.sleep(0.05)
+        _key(0x11)
+        _key(0x56)
+        _key(0x56, up=True)
+        _key(0x11, up=True)
+
+        if restore_clipboard and previous is not None:
+            def restore():
+                time.sleep(0.6)
+                try:
+                    if pyperclip.paste() == text:
+                        pyperclip.copy(previous)
+                except Exception:
+                    pass
+            threading.Thread(target=restore, daemon=True).start()
+        return "Typed the text."
+
+    def click_at(self, x: int, y: int, double: bool = False) -> str:
         import pyautogui
-        logger.info(f"Moving cursor to ({x}, {y}) (Double Click: {double_click})")
-        pyautogui.moveTo(x, y, duration=0.5)
-        if double_click:
+
+        pyautogui.moveTo(x, y, duration=0.25)
+        if double:
             pyautogui.doubleClick()
         else:
             pyautogui.click()
+        return f"Clicked at {x}, {y}."

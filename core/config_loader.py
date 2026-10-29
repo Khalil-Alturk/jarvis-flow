@@ -1,288 +1,357 @@
 """
-Smart Jarvis - Configuration Loader
------------------------------------
-This module handles loading, editing, saving, and observing user settings
-from the YAML configuration file (`config/settings.yaml`). It exposes properties
-with getters and setters, and implements an observer pattern to notify registered
-components immediately when any configuration changes.
+Smart Jarvis - Configuration
+----------------------------
+Loads `config/settings.yaml`, deep-merges it over typed defaults, migrates
+settings written by older versions, and notifies subscribers on save.
+
+Values are addressed with dotted paths: `config.get("stt.provider")`,
+`config.set("tts.voice", "Kore")`. Writes are atomic (temp file + replace)
+so a crash mid-save can never leave a truncated settings file behind.
 """
 
-import os
-import yaml
+import copy
 import logging
+import os
+import sys
+import threading
+
+import yaml
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SETTINGS_PATH = os.path.join("config", "settings.yaml")
+
+DEFAULT_PROSE_PROMPT = (
+    "You are a dictation editor. Clean up the dictated text below.\n"
+    "- Remove filler words (um, uh, you know) and false starts.\n"
+    "- Fix grammar, punctuation and capitalization.\n"
+    "- Format spoken lists as real lists.\n"
+    "- Apply self-corrections (\"no wait, I mean X\" -> keep only X).\n"
+    "- Preserve the speaker's wording and intent; do not summarize or add content.\n"
+    "Output only the final text."
+)
+
+DEFAULT_CODE_PROMPT = (
+    "You are a developer dictation editor. Convert the dictated text below into what a developer meant to type.\n"
+    "- Keep identifiers in their natural casing (camelCase, snake_case, PascalCase).\n"
+    "- Turn spoken symbols into characters (\"dash m\" -> \"-m\", \"dot\" -> \".\").\n"
+    "- Do not add trailing periods to commands or code.\n"
+    "- Apply self-corrections (\"no wait, I mean X\" -> keep only X).\n"
+    "Output only the final text, without markdown fences."
+)
+
+DEFAULT_CUSTOM_PROMPT = (
+    "You are a dictation editor. Rewrite the dictated text below following these rules:\n"
+    "- (add your own rules here)\n"
+    "Output only the final text."
+)
+
+DEFAULTS = {
+    "gemini": {
+        "api_key": "",
+    },
+    "assistant": {
+        "name": "Jarvis",
+        "model": "gemini-3.6-flash",
+        "fallback_model": "gemini-3.5-flash-lite",
+        "vision_model": "gemini-3.6-flash",
+        "request_timeout": 15.0,
+        "thinking_level": "minimal",
+        "extra_instructions": "",
+        "max_history_turns": 12,
+        "speak_responses": True,
+    },
+    "stt": {
+        "provider": "gemini",  # gemini | deepgram
+        "gemini_live_model": "gemini-3.5-transcribe-live",
+        "gemini_batch_model": "gemini-3.5-transcribe",
+        "deepgram_api_key": "",
+        "deepgram_model": "nova-3",
+        "language": "auto",  # "auto" or a BCP-47 code such as "en-US"
+        "final_timeout": 3.0,
+    },
+    "tts": {
+        "provider": "windows",  # windows | gemini | none
+        "gemini_model": "gemini-3.8-flash-lite-tts",
+        "gemini_voice": "Kore",
+        "windows_voice": "",
+        "rate": 0,  # SAPI rate, -10..10
+        "volume": 100,
+    },
+    "audio": {
+        "microphone": "Default (System Standard)",
+    },
+    "wake_word": {
+        "enabled": True,
+        "model": "hey_jarvis",
+        "threshold": 0.5,
+        "no_speech_timeout": 6.0,
+        "max_command_seconds": 20.0,
+    },
+    "dictation": {
+        "enabled": True,
+        "hotkey": "ctrl+alt",
+        "formatting": "instant",  # instant | smart
+        "style": "prose",  # prose | code | custom
+        "transcribe_mode": "smart",  # smart | verbatim (Gemini batch fallback)
+        "prose_prompt": DEFAULT_PROSE_PROMPT,
+        "code_prompt": DEFAULT_CODE_PROMPT,
+        "custom_prompt": DEFAULT_CUSTOM_PROMPT,
+        "dictionary": {},
+        "dictionary_disabled": {},
+        "learn_corrections": True,
+        "restore_clipboard": True,
+        "max_seconds": 120.0,
+    },
+    "memory": {
+        "enabled": True,
+    },
+}
+
+# Model IDs written by older versions that no longer exist or are being shut down.
+RETIRED_MODELS = {
+    "gemini-2.0-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-3-pro-preview": "gemini-3.6-flash",
+    "gemini-3.1-flash-lite-preview": "gemini-3.5-flash-lite",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-pro-preview-tts": "gemini-3.8-flash-tts",
+    "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-lite-tts",
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Returns a copy of `base` with `override` merged in recursively."""
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict) and not key.startswith("dictionary"):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def _resolve_path(path: str) -> str:
+    """Finds settings.yaml next to the app, including inside a PyInstaller bundle."""
+    if os.path.exists(path) or os.path.isabs(path):
+        return path
+    candidates = [
+        os.path.join(os.path.dirname(sys.executable), path),
+        os.path.join(getattr(sys, "_MEIPASS", ""), path),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    return path
+
+
+def migrate_legacy(raw: dict) -> dict:
+    """
+    Converts a settings dict written by Jarvis Flow v2.x (llm/whisper/system
+    sections) into the current schema. Unknown keys are dropped; values the
+    user customized are carried over.
+    """
+    if not raw or not any(k in raw for k in ("llm", "whisper", "system")):
+        return raw or {}
+
+    llm = raw.get("llm", {}) or {}
+    whisper = raw.get("whisper", {}) or {}
+    system = raw.get("system", {}) or {}
+    out = {k: v for k, v in raw.items() if k in DEFAULTS}
+
+    gemini_key = whisper.get("gemini_api_key") or (llm.get("api_key") if llm.get("provider", "gemini") == "gemini" else "")
+    if gemini_key:
+        out.setdefault("gemini", {})["api_key"] = gemini_key
+
+    assistant = out.setdefault("assistant", {})
+    if llm.get("provider", "gemini") == "gemini" and llm.get("model"):
+        assistant["model"] = llm["model"]
+
+    stt = out.setdefault("stt", {})
+    mode = whisper.get("mode", "")
+    stt["provider"] = "deepgram" if mode.startswith("deepgram") else "gemini"
+    if whisper.get("deepgram_api_key"):
+        stt["deepgram_api_key"] = whisper["deepgram_api_key"]
+    langs = whisper.get("languages") or ["auto"]
+    if len(langs) == 1 and langs[0] not in ("auto", None):
+        names = {"english": "en-US", "arabic": "ar-SA", "french": "fr-FR", "spanish": "es-ES", "german": "de-DE"}
+        stt["language"] = names.get(str(langs[0]).lower(), langs[0])
+    if "final_transcript_timeout" in whisper:
+        # Old default (0.6s) was too short for Gemini Live and truncated transcripts.
+        stt["final_timeout"] = max(2.0, float(whisper["final_transcript_timeout"]))
+
+    audio = out.setdefault("audio", {})
+    if system.get("microphone_device"):
+        audio["microphone"] = system["microphone_device"]
+
+    wake = out.setdefault("wake_word", {})
+    if "ear_enabled" in system:
+        wake["enabled"] = bool(system["ear_enabled"])
+    if system.get("wake_word"):
+        wake["model"] = system["wake_word"]
+
+    dictation = out.setdefault("dictation", {})
+    if isinstance(whisper.get("custom_dictionary"), dict):
+        # v2's learner stored unrelated rewrites ("new" -> "nude") that corrupt every
+        # dictation. Keep only plausible corrections active; park the rest, unchanged,
+        # under dictionary_disabled so nothing the user entered is lost.
+        from core.learning import plausible_correction
+
+        active, disabled = {}, {}
+        for orig, repl in whisper["custom_dictionary"].items():
+            o, r = str(orig), str(repl)
+            if o.lower() == r.lower() or plausible_correction(o, r):
+                active[orig] = repl
+            else:
+                disabled[orig] = repl
+        dictation["dictionary"] = active
+        if disabled:
+            dictation["dictionary_disabled"] = disabled
+            logger.warning(f"Disabled {len(disabled)} suspicious dictionary entries: {disabled}")
+    if "auto_dictionary_learning" in whisper:
+        dictation["learn_corrections"] = bool(whisper["auto_dictionary_learning"])
+    smart = whisper.get("smart_dictation_enabled") and whisper.get("dictation_processing_mode", "Instant") != "Instant"
+    dictation["formatting"] = "smart" if smart else "instant"
+    style = str(whisper.get("dictation_mode", "Prose")).lower()
+    dictation["style"] = "code" if style.startswith("code") else ("custom" if style == "custom" else "prose")
+    for old, new in (("dictation_custom_prompt", "custom_prompt"),):
+        if whisper.get(old):
+            dictation[new] = whisper[old]
+
+    logger.info("Migrated settings from the legacy v2 schema.")
+    return out
+
+
 class Config:
-    """
-    Config wraps the settings.yaml configuration dictionary.
-    Supports runtime subscriptions to configuration changes (Observer Pattern)
-    and exposes configuration nodes as type-safe python properties.
-    """
-    
-    def __init__(self, path="config/settings.yaml"):
-        """
-        Initializes the Config class and loads settings from disk.
-        
-        Parameters:
-            path (str): File path to settings.yaml.
-        """
-        self.path = path
-        self.data = {}
+    """Thread-safe settings store with dotted-path access and change notifications."""
+
+    def __init__(self, path: str = DEFAULT_SETTINGS_PATH):
+        self.path = _resolve_path(path)
+        self._lock = threading.RLock()
         self._callbacks = []
+        self.data = copy.deepcopy(DEFAULTS)
         self.reload()
 
-    def subscribe(self, callback):
-        """
-        Registers a callback function to be executed when configuration changes.
-        
-        Parameters:
-            callback (function): Callable with no arguments.
-        """
-        if callback not in self._callbacks:
-            self._callbacks.append(callback)
-
-    def _notify(self):
-        """
-        Notifies all registered subscribers of a configuration update.
-        """
-        for callback in self._callbacks:
-            try:
-                callback()
-            except Exception as e:
-                logger.error(f"Error executing config callback: {e}")
-
+    # ------------------------------------------------------------------ io
     def reload(self):
-        """
-        Reloads configuration from the settings.yaml file and notifies subscribers.
-        """
+        """Reads settings from disk (migrating legacy files) and notifies subscribers."""
+        raw = {}
+        migrated = False
         try:
             if os.path.exists(self.path):
                 with open(self.path, "r", encoding="utf-8") as f:
-                    self.data = yaml.safe_load(f) or {}
-            else:
-                self.data = {}
+                    raw = yaml.safe_load(f) or {}
         except Exception as e:
-            logger.error(f"Failed to load config file: {e}")
-            self.data = {}
-        self._notify()
+            logger.error(f"Could not read {self.path}: {e}. Using defaults.")
+            raw = {}
+
+        if any(k in raw for k in ("llm", "whisper", "system")):
+            raw = migrate_legacy(raw)
+            migrated = True
+
+        with self._lock:
+            self.data = _deep_merge(DEFAULTS, raw)
+            self._upgrade_retired_models()
+
+        if migrated:
+            self.save()
+        else:
+            self._notify()
 
     def save(self):
-        """
-        Saves the current configuration back to settings.yaml and notifies subscribers.
-        """
+        """Atomically writes settings to disk and notifies subscribers."""
+        with self._lock:
+            snapshot = copy.deepcopy(self.data)
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
-                yaml.dump(self.data, f)
-            self._notify()
+            folder = os.path.dirname(self.path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            tmp = f"{self.path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                yaml.safe_dump(snapshot, f, sort_keys=False, allow_unicode=True)
+            os.replace(tmp, self.path)
         except Exception as e:
-            logger.error(f"Failed to save config file: {e}")
+            logger.error(f"Failed to save settings: {e}")
+        self._notify()
 
-    # --- System Config Properties ---
+    def _upgrade_retired_models(self):
+        for path in ("assistant.model", "assistant.fallback_model", "assistant.vision_model", "tts.gemini_model"):
+            current = self.get(path)
+            if current in RETIRED_MODELS:
+                replacement = RETIRED_MODELS[current]
+                logger.warning(f"Model '{current}' is retired; using '{replacement}' for {path}.")
+                self.set(path, replacement)
+
+    # ------------------------------------------------------------ observers
+    def subscribe(self, callback):
+        with self._lock:
+            if callback not in self._callbacks:
+                self._callbacks.append(callback)
+
+    def unsubscribe(self, callback):
+        with self._lock:
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+
+    def _notify(self):
+        with self._lock:
+            callbacks = list(self._callbacks)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as e:
+                logger.error(f"Config subscriber failed: {e}")
+
+    # -------------------------------------------------------------- access
+    def get(self, path: str, default=None):
+        """Returns the value at a dotted path, e.g. `get("stt.provider")`."""
+        with self._lock:
+            node = self.data
+            for part in path.split("."):
+                if not isinstance(node, dict) or part not in node:
+                    return default
+                node = node[part]
+            return copy.deepcopy(node) if isinstance(node, (dict, list)) else node
+
+    def set(self, path: str, value):
+        """Sets the value at a dotted path. Call `save()` to persist."""
+        with self._lock:
+            parts = path.split(".")
+            node = self.data
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+
+    def section(self, name: str) -> dict:
+        return self.get(name, {}) or {}
+
+    # ---------------------------------------------------------- shortcuts
     @property
-    def wake_word(self) -> str:
-        """The active wake-word string (e.g. 'hey_jarvis')."""
-        return self.data.get("system", {}).get("wake_word", "hey_jarvis")
-
-    @wake_word.setter
-    def wake_word(self, value):
-        self.data.setdefault("system", {})["wake_word"] = value
-
-    @property
-    def listening_mode(self) -> str:
-        """The continuous wake-word listening mode ('continuous' or 'push_to_talk')."""
-        return self.data.get("system", {}).get("listening_mode", "continuous")
-
-    @listening_mode.setter
-    def listening_mode(self, value):
-        self.data.setdefault("system", {})["listening_mode"] = value
-
-    @property
-    def ear_enabled(self) -> bool:
-        """True if the Ear listener is enabled."""
-        return self.data.get("system", {}).get("ear_enabled", True)
-
-    @ear_enabled.setter
-    def ear_enabled(self, value: bool):
-        self.data.setdefault("system", {})["ear_enabled"] = value
-
-    @property
-    def system_prompt(self) -> str:
-        """The core LLM instructions for parsing intents."""
-        default_prompt = (
-            "You are the brain of a desktop voice assistant named Jarvis.\n"
-            "Your task is to parse the user's command and output a JSON object representing the intent.\n\n"
-            "**SAFETY PROTOCOL (applies ONLY when action is \"browser_extension\")**:\n"
-            "1. NEVER target \"Delete\", \"Remove\", or \"Trash\" buttons unless the user explicitly asks.\n"
-            "2. Keep interactions focused strictly on the user's positive goal.\n\n"
-            "Note: \"system_control\" is a valid action for closing, minimizing, or maximizing windows.\n"
-            "Note: \"timer\" and \"alarm\" are valid actions for setting, cancelling, or listing timers and alarms.\n"
-            "Note: You are provided with real-time Date & Time and Active Timers in the prompt context. Use it to answer date/time questions or set accurate durations.\n"
-            "Note: If you have failed to fulfill the user's intent recently, output action \"visual_fallback\" to trigger a screenshot.\n\n"
-            "The JSON must have the following keys:\n"
-            "- \"response\": a brief conversational reply to the user\n"
-            "- \"action\": one of \"media_control\", \"open_app\", \"web_search\", \"system_control\", \"browser_extension\", \"timer\", \"alarm\", \"visual_fallback\", \"unknown\"\n"
-            "- \"target\": the application, subject, or timer/alarm label\n"
-            "- \"command\": the specific command (e.g., \"pause\", \"play\", \"close\", \"open\", \"https://youtube.com\", \"start\", \"cancel\", \"list\")\n"
-            "- \"duration\": (for timer/alarm) integer duration in seconds to wait before timer/alarm expires\n\n"
-            "**If action is \"browser_extension\"**, you MUST also include these extra keys:\n"
-            "- \"operation\": one of \"click\", \"type\", \"type_contenteditable\", \"press_enter\", \"scroll\", \"scroll_up\", \"read_text\", \"get_page_info\", \"navigate\", \"open_tab\"\n"
-            "- \"selector\": a CSS selector targeting the element (e.g., \"#search\", \"a[href*='video']\"). Default \"\" for operations like scroll, get_page_info, navigate, open_tab.\n"
-            "- \"value\": text to type (for type/type_contenteditable), scroll amount in pixels (for scroll/scroll_up), or URL to load/open (for navigate/open_tab). Default \"\" for click.\n"
-            "- \"index\": which element to target if multiple match (0-indexed). Default 0.\n\n"
-            "**Explanation of Operations**:\n"
-            "- \"click\", \"type\", \"type_contenteditable\", \"press_enter\", \"scroll\", \"scroll_up\", \"read_text\", \"get_page_info\": run within the current active webpage DOM.\n"
-            "- \"navigate\": loads a new URL in the current tab. Specify the URL in \"value\" (e.g., \"https://youtube.com\").\n"
-            "- \"open_tab\": opens a new tab. Specify the URL in \"value\" (e.g., \"https://youtube.com\").\n\n"
-            "If the user's message contains a `[Current page DOM context]` block, use the provided list of elements to identify the correct selectors for \"browser_extension\" operations.\n\n"
-            "Respond ONLY with valid JSON. Do not include markdown formatting or any other text."
+    def gemini_api_key(self) -> str:
+        """Gemini key from settings, falling back to GEMINI_API_KEY / GOOGLE_API_KEY."""
+        return (
+            (self.get("gemini.api_key") or "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
-        return self.data.get("system", {}).get("system_prompt", default_prompt)
-
-    @system_prompt.setter
-    def system_prompt(self, value: str):
-        self.data.setdefault("system", {})["system_prompt"] = value
-
-
-    # --- LLM Brain Config Properties ---
-    @property
-    def llm_provider(self) -> str:
-        """The selected LLM backend API ('gemini', 'openai', or 'ollama')."""
-        return self.data.get("llm", {}).get("provider", "gemini")
-
-    @llm_provider.setter
-    def llm_provider(self, value):
-        self.data.setdefault("llm", {})["provider"] = value
-
-    @property
-    def llm_model(self) -> str:
-        """The model ID for the selected LLM provider (e.g. 'gemini-3.1-flash-lite')."""
-        return self.data.get("llm", {}).get("model", "gemini-3.1-flash-lite")
-
-    @llm_model.setter
-    def llm_model(self, value):
-        self.data.setdefault("llm", {})["model"] = value
-
-    @property
-    def llm_api_key(self) -> str:
-        """The API key string for the selected LLM provider."""
-        return self.data.get("llm", {}).get("api_key", "")
-
-    @llm_api_key.setter
-    def llm_api_key(self, value):
-        self.data.setdefault("llm", {})["api_key"] = value
-
-    # --- Speech-To-Text (Whisper) Properties ---
-    @property
-    def whisper_mode(self) -> str:
-        """The STT processing method ('local', 'openai_api', or 'deepgram_api')."""
-        return self.data.get("whisper", {}).get("mode", "local")
-
-    @whisper_mode.setter
-    def whisper_mode(self, value):
-        self.data.setdefault("whisper", {})["mode"] = value
-
-    @property
-    def whisper_model(self) -> str:
-        """Local Whisper model size if mode is local ('tiny', 'base', 'small', etc.)."""
-        return self.data.get("whisper", {}).get("model", "base")
-
-    @whisper_model.setter
-    def whisper_model(self, value):
-        self.data.setdefault("whisper", {})["model"] = value
-
-    @property
-    def whisper_languages(self) -> list:
-        """List of target transcription languages (e.g. ['english', 'arabic'])."""
-        return self.data.get("whisper", {}).get("languages", ["auto"])
-
-    @whisper_languages.setter
-    def whisper_languages(self, value):
-        self.data.setdefault("whisper", {})["languages"] = value
-
-    @property
-    def whisper_api_key(self) -> str:
-        """API key used for OpenAI Whisper API."""
-        return self.data.get("whisper", {}).get("openai_api_key", "")
-
-    @whisper_api_key.setter
-    def whisper_api_key(self, value):
-        self.data.setdefault("whisper", {})["openai_api_key"] = value
 
     @property
     def deepgram_api_key(self) -> str:
-        """API key used for Deepgram Nova-2 API."""
-        return self.data.get("whisper", {}).get("deepgram_api_key", "")
-
-    @deepgram_api_key.setter
-    def deepgram_api_key(self, value):
-        self.data.setdefault("whisper", {})["deepgram_api_key"] = value
-
-    # --- Smart Dictation Properties ---
-    @property
-    def smart_dictation_enabled(self) -> bool:
-        """True if dictated text should be post-processed and formatted by the LLM Brain."""
-        return self.data.get("whisper", {}).get("smart_dictation_enabled", False)
-
-    @smart_dictation_enabled.setter
-    def smart_dictation_enabled(self, value: bool):
-        self.data.setdefault("whisper", {})["smart_dictation_enabled"] = value
-
-    @property
-    def dictation_mode(self) -> str:
-        """Active dictation formatting guidelines mode ('Prose' or 'Code / Developer')."""
-        return self.data.get("whisper", {}).get("dictation_mode", "Prose")
-
-    @dictation_mode.setter
-    def dictation_mode(self, value: str):
-        self.data.setdefault("whisper", {})["dictation_mode"] = value
-
-    @property
-    def dictation_prose_prompt(self) -> str:
-        default = 'You are a professional Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. Remove all filler words (um, uh, like).\n2. Correct grammar and punctuation.\n3. Format spoken lists natively (e.g., "1 apples 2 bananas" -> numbered list).\n4. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.\n5. Do NOT aggressively rewrite or omit functional words (e.g., "email", "send", "write", "open"). Preserve the user\'s phrasing and intent. For example, if the user says "email zac at example.com", output "email zac@example.com", NOT just "zac@example.com".\n\nOutput ONLY the final, perfectly formatted text. No preamble or conversational text.'
-        return self.data.get("whisper", {}).get("dictation_prose_prompt", default)
-
-    @dictation_prose_prompt.setter
-    def dictation_prose_prompt(self, value: str):
-        self.data.setdefault("whisper", {})["dictation_prose_prompt"] = value
-
-    @property
-    def dictation_code_prompt(self) -> str:
-        default = 'You are an advanced Developer Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. Parse the syntax literally as code or technical context.\n2. Preserve exact casing where appropriate (camelCase, snake_case, PascalCase).\n3. DO NOT add periods at the end of lines if it looks like code or a command.\n4. Interpret CLI commands correctly (e.g. "git commit dash m" -> "git commit -m").\n5. If the user backtracks (e.g. "actually wait no I mean X"), apply the correction perfectly.\n\nOutput ONLY the final, perfectly formatted text. No markdown formatting unless dictated.'
-        return self.data.get("whisper", {}).get("dictation_code_prompt", default)
-
-    @dictation_code_prompt.setter
-    def dictation_code_prompt(self, value: str):
-        self.data.setdefault("whisper", {})["dictation_code_prompt"] = value
-
-    @property
-    def dictation_custom_prompt(self) -> str:
-        default = 'You are a Custom Dictation Editor.\nThe user dictated the following raw text via Speech-to-Text:\n"{raw_text}"\n\nInstructions:\n1. [Add your custom instructions here]\n\nOutput ONLY the final, perfectly formatted text.'
-        return self.data.get("whisper", {}).get("dictation_custom_prompt", default)
-
-    @dictation_custom_prompt.setter
-    def dictation_custom_prompt(self, value: str):
-        self.data.setdefault("whisper", {})["dictation_custom_prompt"] = value
+        return (self.get("stt.deepgram_api_key") or "").strip() or os.environ.get("DEEPGRAM_API_KEY", "").strip()
 
     @property
     def custom_dictionary(self) -> dict:
-        """Dictionary mapping of misspelled/original words to corrected/replacement words."""
-        val = self.data.get("whisper", {}).get("custom_dictionary", {})
-        if isinstance(val, str):
-            # Convert legacy comma-separated list to empty dict
-            return {}
-        return val if isinstance(val, dict) else {}
+        value = self.get("dictation.dictionary", {})
+        return value if isinstance(value, dict) else {}
 
     @custom_dictionary.setter
     def custom_dictionary(self, value: dict):
-        self.data.setdefault("whisper", {})["custom_dictionary"] = value
+        self.set("dictation.dictionary", dict(value or {}))
 
     @property
-    def auto_dictionary_learning(self) -> bool:
-        """True if UIA monitoring is enabled to auto-learn vocabulary corrections made by the user."""
-        return self.data.get("whisper", {}).get("auto_dictionary_learning", False)
-
-    @auto_dictionary_learning.setter
-    def auto_dictionary_learning(self, value: bool):
-        self.data.setdefault("whisper", {})["auto_dictionary_learning"] = value
+    def stt_language(self) -> str | None:
+        """BCP-47 language code, or None for automatic detection."""
+        lang = (self.get("stt.language") or "auto").strip()
+        return None if lang.lower() == "auto" else lang

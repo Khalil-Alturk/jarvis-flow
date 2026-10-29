@@ -10,6 +10,7 @@ and logs execution outcomes.
 import json
 import logging
 import os
+import re
 import time
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ class ScenarioManager:
         Saves the current scenarios list back to the JSON database file.
         """
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump({"scenarios": self.scenarios}, f, indent=2)
         except Exception as e:
@@ -59,119 +60,85 @@ class ScenarioManager:
 
     def match(self, text: str) -> dict | None:
         """
-        Matches a spoken text command against scenario triggers.
-        
-        Parameters:
-            text (str): The transcribed command string.
-            
-        Returns:
-            dict: The matching scenario dictionary if a trigger matches, otherwise None.
+        Returns the enabled scenario whose trigger phrase appears in `text` as whole
+        words (so a "test" trigger doesn't fire on "latest news"). Longest trigger wins.
         """
-        text = text.lower()
+        spoken = " " + re.sub(r"[^\w\s]", " ", text.lower()) + " "
+        spoken = re.sub(r"\s+", " ", spoken)
+        best = None
         for scenario in self.scenarios:
             if not scenario.get("enabled", True):
                 continue
-            trigger = scenario.get("trigger", "").lower()
-            if trigger and trigger in text:
-                logger.info(f"Trigger matched scenario: '{trigger}' in command '{text}'")
-                return scenario
+            trigger = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", scenario.get("trigger", "").lower())).strip()
+            if trigger and f" {trigger} " in spoken and (best is None or len(trigger) > len(best[0])):
+                best = (trigger, scenario)
+        if best:
+            logger.info(f"Scenario trigger '{best[0]}' matched '{text}'")
+            return best[1]
         return None
 
-    def execute(self, scenario: dict, hands, mouth) -> list[dict]:
+    def find(self, name: str) -> dict | None:
+        """Finds a scenario by (case-insensitive, partial) name."""
+        name = (name or "").lower().strip()
+        exact = [s for s in self.scenarios if s.get("name", "").lower() == name]
+        if exact:
+            return exact[0]
+        partial = [s for s in self.scenarios if name and name in s.get("name", "").lower()]
+        return partial[0] if partial else None
+
+    def execute(self, scenario: dict, toolbox) -> list[dict]:
         """
-        Executes scenario action steps in sequence.
-        
-        Parameters:
-            scenario (dict): Scenario definition containing name and lists of steps.
-            hands (Hands): OS Automation driver.
-            mouth (Mouth): Voice synthesizer helper.
-            
-        Returns:
-            list: List of execution step result logs.
+        Runs the scenario's steps in order through the shared ToolBox.
+        Returns one {"status": "success"|"error", "action": str} per step.
         """
         logger.info(f"Executing scenario: {scenario.get('name')}")
         results = []
-        
-        steps = scenario.get("steps", [])
-        for i, step in enumerate(steps):
-            step_type = step.get("type")
-            logger.info(f"Executing step {i+1}/{len(steps)}: {step_type}")
-            
+        for i, step in enumerate(scenario.get("steps", []), 1):
+            kind = step.get("type")
+            label, outcome = kind, None
             try:
-                # ROUTE STEP TYPE DEFINITIONS
-                
-                # 1. Text-To-Speech Output
-                if step_type == "speak":
-                    text = step.get("text", "")
-                    mouth.speak(text)
-                    results.append({"status": "success", "action": f"Speak: {text}"})
-                
-                # 2. Time delay sleep
-                elif step_type == "wait":
+                if kind == "speak":
+                    label = f"Speak: {step.get('text', '')}"
+                    if toolbox.mouth:
+                        toolbox.mouth.speak(step.get("text", ""))
+                elif kind == "wait":
                     seconds = float(step.get("seconds", 1.0))
+                    label = f"Wait {seconds}s"
                     time.sleep(seconds)
-                    results.append({"status": "success", "action": f"Wait {seconds}s"})
-                
-                # 3. Native App execution
-                elif step_type == "open_app":
-                    target = step.get("target", "")
-                    intent = {"action": "open_app", "target": target, "command": "open"}
-                    success = hands.execute_intent(intent)
-                    status = "success" if success else "error"
-                    results.append({"status": status, "action": f"Open App: {target}"})
-                    
-                # 4. Chrome helper URL navigation
-                elif step_type in ["navigate", "open_tab"]:
+                elif kind == "open_app":
+                    label = f"Open app: {step.get('target', '')}"
+                    outcome = toolbox.call("open_app", {"name": step.get("target", "")})
+                elif kind in ("navigate", "open_tab"):
                     url = step.get("url", "")
-                    intent = {
-                        "action": "browser_extension", 
-                        "operation": step_type, 
-                        "value": url
-                    }
-                    success = hands.execute_intent(intent)
-                    status = "success" if success else "error"
-                    results.append({"status": status, "action": f"{step_type}: {url}"})
-                    
-                # 5. Chrome text input typing
-                elif step_type == "type":
-                    text = step.get("text", "")
+                    label = f"{kind}: {url}"
+                    outcome = toolbox.call("open_website", {"url": url, "new_tab": kind == "open_tab"})
+                elif kind in ("type", "click"):
                     selector = step.get("selector", "")
-                    intent = {
-                        "action": "browser_extension", 
-                        "operation": "type", 
-                        "selector": selector,
-                        "value": text
-                    }
-                    success = hands.execute_intent(intent)
-                    status = "success" if success else "error"
-                    results.append({"status": status, "action": f"Type '{text}' into {selector}"})
-                    
-                # 6. Chrome element clicking
-                elif step_type == "click":
-                    selector = step.get("selector", "")
-                    intent = {
-                        "action": "browser_extension", 
-                        "operation": "click", 
-                        "selector": selector
-                    }
-                    success = hands.execute_intent(intent)
-                    status = "success" if success else "error"
-                    results.append({"status": status, "action": f"Click {selector}"})
-                    
-                # 7. Native media keys
-                elif step_type == "media_control":
-                    command = step.get("command", "")
-                    intent = {"action": "media_control", "command": command}
-                    success = hands.execute_intent(intent)
-                    status = "success" if success else "error"
-                    results.append({"status": status, "action": f"Media: {command}"})
-                
+                    label = f"{kind} {selector}"
+                    if toolbox.bridge is None:
+                        outcome = {"error": "Browser bridge unavailable."}
+                    else:
+                        params = {"selector": selector}
+                        if kind == "type":
+                            params.update(text=step.get("text", ""), submit=bool(step.get("submit", False)))
+                        res = toolbox.bridge.request(kind, params)
+                        outcome = {"result": res.get("result")} if res.get("ok") else {"error": res.get("error")}
+                elif kind == "media_control":
+                    command = step.get("command", "play_pause")
+                    legacy = {"pause": "play_pause", "play": "play_pause", "toggle": "play_pause",
+                              "volume up": "volume_up", "volume down": "volume_down"}
+                    label = f"Media: {command}"
+                    outcome = toolbox.call("media_control", {"action": legacy.get(command, command)})
+                elif kind == "keys":
+                    label = f"Keys: {step.get('keys', '')}"
+                    outcome = toolbox.call("press_keys", {"keys": step.get("keys", "")})
                 else:
-                    logger.warning(f"Unknown scenario step type encountered: {step_type}")
-                    results.append({"status": "error", "action": f"Unknown type: {step_type}"})
-                    
+                    outcome = {"error": f"Unknown step type {kind}"}
             except Exception as e:
-                logger.error(f"Error executing step {step}: {e}")
-                results.append({"status": "error", "action": f"Error in {step_type}: {e}"})
-                
+                outcome = {"error": str(e)}
+            ok = outcome is None or "error" not in outcome
+            if not ok:
+                logger.warning(f"Scenario step {i} ({label}) failed: {outcome.get('error')}")
+            results.append({"status": "success" if ok else "error",
+                            "action": label if ok else f"{label} - {outcome.get('error')}"})
         return results

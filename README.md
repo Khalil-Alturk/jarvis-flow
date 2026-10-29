@@ -1,185 +1,323 @@
-# 🎙️ Jarvis Flow
+# Smart Jarvis
 
-A premium, highly modular, extensible, and local-first desktop AI voice assistant and dictation engine designed specifically for Windows.
+Smart Jarvis is a voice assistant and push-to-talk dictation tool for Windows. Say "Hey Jarvis" to open apps and websites, control media and windows, set timers, look at your screen, or drive your browser. Hold a hotkey to dictate text into any app.
 
-Jarvis Flow blends seamless wake-word interaction, continuous keyboard dictation (similar to Wispr Flow), zero-dependency native sound effects, system-wide cursor animations, real-time UI Automation (UIA) dictionary learning, and visual screenshot fallbacks to provide a state-of-the-art voice workflow.
+Everything runs on your PC except the AI calls, which go to Google's Gemini API (and optionally Deepgram for speech recognition). Gemini handles the assistant, speech-to-text, text-to-speech and screen understanding.
 
----
+## Features
 
-## 🚀 Architectural Flow
+- **Wake word.** openWakeWord listens locally for "Hey Jarvis". Command audio is only sent to the speech service after the wake word, or when you press Talk.
+- **Voice and typed commands.** Commands go through Gemini function calling over a set of tools. A local fast path handles common phrases such as "pause", "volume up" or "what time is it" without a network round trip.
+- **Push-to-talk dictation.** Hold Ctrl+Alt in any app, speak, release. The text is transcribed and pasted into the focused field, and your clipboard is restored afterwards.
+- **Dictation cleanup.** Instant local formatting (snippets, a custom dictionary, capitalization), or smart formatting where Gemini rewrites the text in prose, code or custom style.
+- **Learns from your corrections.** If you fix a misheard word in the text field within 15 seconds, the fix can be added to your dictionary. Guardrails reject rewrites and unrelated words.
+- **Browser control.** A Chrome extension lets the assistant read pages, click, type, scroll and manage tabs.
+- **Scenarios.** Save multi-step automations (speak, wait, open an app, type, click, media keys, shortcuts) and run them by name.
+- **Timers and alarms, and long-term memory.** "Remember that my sister is called Sara" is saved to a local file and used in later conversations.
+- **Plugins.** Drop a Python file into `plugins/` to add your own tools.
+- **Windows packaging.** A standalone build and an installer script that adds Start Menu and Desktop shortcuts and an optional sign-in start.
 
-Jarvis Flow separates concerns across background workers and a CustomTkinter GUI using a thread-safe state machine:
+## Requirements
+
+- Windows 10 or 11
+- Python 3.10 or newer. On Python 3.10 the Gemini SDK is pinned below 2.34, because newer versions require Python 3.11.
+- A microphone
+- An internet connection
+- A Gemini API key from Google AI Studio: https://aistudio.google.com/apikey
+- Google Chrome, only if you want browser control
+
+## Quick start
+
+1. Get the code and open a terminal in the project folder.
+
+2. Create a virtual environment and install the dependencies:
+
+   ```bat
+   python -m venv .venv
+   .venv\Scripts\activate
+   python -m pip install -r requirements.txt
+   ```
+
+3. Add your API key. Either paste it into Settings in the app, or create `config/.env` with this line:
+
+   ```
+   GEMINI_API_KEY=your-key-here
+   ```
+
+4. Start the app:
+
+   ```bat
+   python main.py
+   ```
+
+5. Check that everything is set up correctly:
+
+   ```bat
+   python main.py --diagnose
+   ```
+
+   The command prints one line per check and exits with code 1 if a required check fails.
+
+To run without the window (Ctrl+C quits), use `python main.py --no-gui`. Add `--verbose` for debug logging.
+
+## Using Smart Jarvis
+
+**Wake word.** Say "Hey Jarvis", pause briefly, then say your command. The default wake word is `hey_jarvis`, and you can turn it off in Settings. If the wake-word model fails to load, the app logs an error and voice commands still work through the Talk button.
+
+**Talk button.** Starts one command without the wake word.
+
+**Typed commands.** Type into the command box on the Dashboard. Typed commands go through the same pipeline as spoken ones.
+
+**Dictation.** Click into any text field, hold **Ctrl+Alt**, speak, and release. Press **Esc** while holding to cancel. The hotkey is set by `dictation.hotkey` (see Configuration).
+
+Example commands:
+
+| Say | What happens |
+|---|---|
+| "What time is it?" | Answered locally from the fast path |
+| "Pause the music" / "Volume up" | Sends the media key |
+| "Open Spotify" | Opens the app by name, searching the Start Menu |
+| "Open YouTube" | Opens youtube.com |
+| "Search YouTube for lo-fi beats" | Opens YouTube search results |
+| "Set a timer for ten minutes" | Starts a countdown; the chime plays and the label is spoken |
+| "Set an alarm for 7:30" | Sets an alarm for the next 07:30 |
+| "Minimize this window" | Minimizes the active window |
+| "Remember that my dog is named Max" | Saves the fact for later conversations |
+| "What's on my screen?" | Takes a screenshot and answers from it |
+| "Click the blue Send button" | Finds the button on screen and clicks it |
+| "Read this page" | Reads the current browser tab (needs the extension) |
+| "Run \<scenario name\>" | Runs a scenario you defined |
+
+## Browser extension
+
+The extension lets the assistant act inside Chrome.
+
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and select the `extension` folder in this project.
+3. Keep Smart Jarvis running. The extension connects to the app at `ws://127.0.0.1:5050`.
+
+The bridge listens on 127.0.0.1 only and accepts connections only from browser extensions, so web pages cannot connect to it.
+
+After you update the project, open `chrome://extensions` and click the reload icon on Jarvis Connector.
+
+## Configuration
+
+Settings are stored in `config/settings.yaml`. The app writes this file itself when you save from the Settings page, and it is git-ignored. The annotated reference is `config/settings.yaml.example`.
+
+| Section | What it controls |
+|---|---|
+| `gemini` | Gemini API key. `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the environment or `config/.env` also work. |
+| `assistant` | Models, fallback model, request timeout, thinking level, spoken replies, conversation length, extra instructions |
+| `stt` | Speech-to-text provider (`gemini` or `deepgram`), models, language, how long to wait for the last words |
+| `tts` | Voice output: `windows` (offline Windows voices, the default), `gemini` (neural voices), or `none` |
+| `audio` | Microphone to use |
+| `wake_word` | Wake word on or off, model, sensitivity threshold, timeouts |
+| `dictation` | Hotkey, formatting (`instant` or `smart`), style (`prose`, `code` or `custom`), custom dictionary, correction learning, clipboard restore |
+| `memory` | Use the saved facts on or off |
+
+Default models:
+
+| Purpose | Setting | Default |
+|---|---|---|
+| Assistant | `assistant.model` | `gemini-3.6-flash` |
+| Assistant fallback | `assistant.fallback_model` | `gemini-3.5-flash-lite` |
+| Vision (screen) | `assistant.vision_model` | `gemini-3.6-flash` |
+| Streaming speech-to-text | `stt.gemini_live_model` | `gemini-3.5-transcribe-live` |
+| Batch speech-to-text | `stt.gemini_batch_model` | `gemini-3.5-transcribe` |
+| Gemini text-to-speech (optional) | `tts.gemini_model` | `gemini-3.8-flash-lite-tts` |
+
+Deepgram Nova-3 is available as an alternative speech-to-text provider. Set `stt.provider: deepgram` and provide `DEEPGRAM_API_KEY` (or `stt.deepgram_api_key`).
+
+If a settings file from Jarvis Flow v2 is found, it is migrated on first run. See "Upgrading from Jarvis Flow" below.
+
+Long-term memory is stored in `config/memory.json`, which is also git-ignored.
+
+## What the assistant can do
+
+These are the tools the model can call. Plugins can add more.
+
+| Area | Tools |
+|---|---|
+| Apps and web | `open_app`, `open_website`, `web_search` (Google, YouTube, Maps, Images) |
+| Media and windows | `media_control`, `window_control`, `list_windows` |
+| Input | `type_text`, `press_keys` |
+| Time | `set_timer`, `set_alarm`, `list_timers`, `cancel_timers` |
+| Memory | `remember`, `forget` |
+| Screen (Gemini vision) | `look_at_screen`, `click_on_screen` |
+| Browser (extension) | `browser_get_page`, `browser_click`, `browser_type`, `browser_scroll`, `browser_read`, `browser_tabs` |
+| Automations | `run_scenario` |
+
+## Privacy
+
+- **Sent to Google (Gemini):** command audio while a command or dictation is being transcribed, the resulting text, the tool results the assistant reads, and screenshots when you ask it to look at or click something on screen. If you select Deepgram for speech-to-text, command audio goes to Deepgram instead.
+- **Stays on your PC:** wake-word detection, settings, memory facts, scenarios, and logs.
+- **Logs** in `logs/jarvis.log` include your commands and tool arguments. Share them with care.
+- **Secrets:** your API keys live in `config/settings.yaml` or `config/.env`. Both are git-ignored. Do not commit them.
+
+## Troubleshooting
+
+Start with the health check:
+
+```bat
+python main.py --diagnose
+```
+
+Each check prints OK, WARN or FAIL with a plain-language explanation. The log file is `logs/jarvis.log`, and `--verbose` adds debug detail.
+
+| Symptom | Likely cause and fix |
+|---|---|
+| "No Gemini API key set" | Add the key in Settings, or put `GEMINI_API_KEY=...` in `config/.env`. |
+| Key rejected | The key is wrong or was revoked. Create a new one at https://aistudio.google.com/apikey. |
+| "... is not available to this key (retired or misspelled)" | The model ID is retired or mistyped. Known retired IDs are upgraded automatically on startup. For others, set the current ID in `assistant.model` or the matching setting. |
+| "Rate limit or quota reached" (429) | The request is retried with backoff, then sent to `assistant.fallback_model`. If all models are limited, wait a moment or check your Gemini quota. |
+| "No microphone could be opened" | Windows is blocking microphone access. Go to Settings > Privacy & security > Microphone and allow desktop apps to use the microphone. |
+| Microphone level is silent | The input is muted, or a different device is selected. Check the device in Windows Sound settings and `audio.microphone`. |
+| Holding Ctrl+Alt types unexpected characters, or dictation does not start | On some keyboard layouts (including many international layouts), Ctrl+Alt is AltGr. Change `dictation.hotkey`, for example to `ctrl+shift` or `f9`. |
+| Dictation does nothing in an app | If the target window runs as administrator, Windows does not let a normal app type into it. Run Smart Jarvis as administrator too, or dictate into a different window. |
+| Browser extension "Not connected" | Load the `extension` folder (Developer mode, Load unpacked). Make sure Chrome is running and Smart Jarvis is running. After an update, click reload on the extension. |
+| "Smart Jarvis is already running" | Only one instance can run at a time. Close the running copy first. |
+
+## Architecture
 
 ```
-                     [Voice Commands]
-                            │
-                            ▼
-                    ┌──────────────┐
-                    │  Ear Module  │ (Continuous Wake Word Listener)
-                    └──────┬───────┘
-                           │
-                           ▼
-                    ┌──────────────┐
-                    │ Whisper STT  │ (Local Faster-Whisper, OpenAI API, or Deepgram API)
-                    └──────┬───────┘
-                           │
-                           ▼
-                    ┌──────────────┐
-                    │  Brain (LLM) │ (Intent Classifier / Formatting Engine)
-                    └──────┬───────┘
-                           │
-            ┌──────────────┴──────────────┐
-            ▼                             ▼
-   ┌────────────────┐            ┌─────────────────┐
-   │  Hands Module  │            │ Chrome Bridge   │ (WebSockets/HTTP server)
-   │ (OS Keyboard,  │            │ (DOM Extraction,│
-   │ Window Focus,  │            │  Web Automation)│
-   │ Visual Click)  │            └─────────────────┘
-   └────────────────┘
+ Microphone
+     |
+ AudioHub   one capture for everything, 16 kHz mono, 80 ms blocks
+     |                                      |
+ Ear: wake word "hey jarvis"            Dictation: hold Ctrl+Alt
+ (openWakeWord, local)                  (pynput hotkey, Esc cancels)
+     |                                      |
+ Streaming STT  (Gemini Live or Deepgram; the provider's VAD ends the utterance)
+     |                                      |
+     |                       batch STT fallback if streaming fails or is empty
+     |                                      |
+ Brain                                  Instant formatting (local)
+   1. scenario trigger?                 or smart formatting (Gemini)
+   2. local fast path?                       |
+   3. Gemini function calling           paste into the focused app
+      over the ToolBox                  (clipboard restored)
+     |                                      |
+ Tools: apps, web, media, windows,      CorrectionLearner
+ typing, timers, memory, screen,        (UI Automation, watches for 15 s)
+ browser, scenarios, plugins
+     |
+ Reply: spoken (Mouth) and shown in the GUI
 ```
 
-The smart dictation pipeline handles instant system-wide text entry:
+Module map:
 
+| Module | Role |
+|---|---|
+| `main.py` | Entry point. Flags, logging, single-instance check, GUI or `--no-gui` |
+| `core/runtime.py` | Builds and connects all components; start and shutdown |
+| `core/audio.py` | `AudioHub`: opens the microphone once and shares it |
+| `core/audio_devices.py` | Lists input devices |
+| `core/ear.py` | Wake word and command capture; `trigger()` backs the Talk button |
+| `core/dictation.py` | Push-to-talk: hotkey, streaming STT, paste with clipboard restore |
+| `core/stt/` | `__init__.py` (facade with fallback), `base.py` (session interface), `gemini_live.py`, `deepgram_live.py`, `batch.py` |
+| `core/brain.py` | Routes commands (scenarios, fast path, Gemini function calling); smart dictation formatting |
+| `core/fast_path.py` | Exact local phrases that skip the model |
+| `core/tools.py` | `ToolBox`: every action as a tool; loads plugins |
+| `core/hands.py` | Windows automation: apps, windows, media keys, typing, shortcuts |
+| `core/vision.py` | Screenshots and Gemini vision for look and click |
+| `core/browser_bridge.py` | Local WebSocket server (127.0.0.1:5050) for the extension |
+| `core/scenarios.py` | Scenario storage and execution (`config/scenarios.json`) |
+| `core/timer_manager.py` | Timers and alarms on one scheduler thread |
+| `core/memory.py` | Long-term facts (`config/memory.json`) |
+| `core/mouth.py` | Text-to-speech: Windows SAPI, Gemini TTS, or none |
+| `core/local_formatter.py` | Instant formatting: snippets, dictionary, capitalization |
+| `core/learning.py` | Learns corrections from the text field via UI Automation |
+| `core/gemini_client.py` | Shared Gemini client: retries, fallback model, readable errors |
+| `core/config_loader.py` | Settings schema (`DEFAULTS`), dotted access, migration, retired-model upgrades |
+| `core/state.py` | Thread-safe state and events shared with the GUI |
+| `core/diagnostics.py` | Health checks (`--diagnose`) |
+| `core/sound_fx.py`, `core/cursor_fx.py` | Sound effects and cursor feedback |
+| `gui/` | CustomTkinter interface |
+| `extension/` | Chrome extension (Manifest V3) |
+| `plugins/` | Your extra tools |
+| `installer/setup_windows.py`, `install.bat`, `build_exe.py`, `build.bat` | Windows setup and packaging |
+
+## Plugins
+
+Any `plugins/*.py` file that defines `register(toolbox)` is loaded at startup. Add tools with `toolbox.add(name, description, json_schema, handler)`. Return a short string describing the result, or raise `ActionError` to report a failure the assistant can read out.
+
+`plugins/example_plugin.py` adds a dice roller:
+
+```python
+import random
+
+from core.hands import ActionError
+
+
+def register(toolbox):
+    def roll_dice(sides: int = 6, count: int = 1) -> str:
+        if not (2 <= sides <= 1000 and 1 <= count <= 20):
+            raise ActionError("I can roll 1 to 20 dice with 2 to 1000 sides.")
+        rolls = [random.randint(1, sides) for _ in range(count)]
+        return f"Rolled {rolls} (total {sum(rolls)})."
+
+    toolbox.add(
+        "roll_dice",
+        "Roll one or more dice.",
+        {
+            "type": "object",
+            "properties": {
+                "sides": {"type": "integer", "description": "Sides per die (default 6)."},
+                "count": {"type": "integer", "description": "Number of dice (default 1)."},
+            },
+        },
+        roll_dice,
+    )
 ```
-[Hold Ctrl+Alt] ───► [Record mono PCM audio] ───► [Release hotkey]
-                                                       │
-                                                       ▼
-[Virtual Paste] ◄─── [Brain.format_dictation (LLM)] ◄── [Transcribe (STT)]
-       │
-       ▼
-[Start UIA Polling (15s)] ───► [Read edit control text] ───► [Detect corrections] ───► [Update Dictionary]
+
+## Development
+
+Install the development dependencies and run the tests:
+
+```bat
+python -m pip install -r requirements-dev.txt
+python -m pytest tests -q
 ```
 
----
+pytest is pinned below 9 because 9.x fails on Python 3.10.
 
-## ✨ Features Catalog
+Notes for contributors:
 
-### 1. 🖱️ System-Wide Cursor FX
-Provides immediate, global visual feedback of Jarvis's active states across all Windows applications by altering the cursor:
-*   **Listening**: Cursor switches to standard arrow + spinning circle (`IDC_APPSTARTING`).
-*   **Transcribing**: Cursor switches to full spinner (`IDC_WAIT`).
-*   **Failure**: Cursor switches to slashed circle (`IDC_NO`) for 1.5 seconds, accompanied by sound.
-*   **Advanced Coverage**: Replaces `IDC_ARROW`, `IDC_IBEAM` (text entry), and `IDC_HAND` (links) slots simultaneously so animations remain visible when hovering over textboxes.
-*   **Custom Animation Files**: Custom `.ani` (animated) or `.cur` (static) files can be loaded from `config/cursors/` (`listening.ani`, `transcribing.ani`, `failed.ani`).
+- Settings go through `DEFAULTS` in `core/config_loader.py`. Add a key there first, then document it in `config/settings.yaml.example`.
+- Actions go through `ToolBox`. The fast path, scenarios and plugins call the same handlers the model does.
+- Logs go to `logs/jarvis.log` (rotated). Uncaught errors from any thread are logged there too.
 
-### 2. 🎛️ Continuous Keyboard Dictation (WhisperFlow)
-*   **Instant Trigger**: Hold `Ctrl + Alt` to start recording. Release the keys to stop, transcribe, and paste directly into the active application.
-*   **Smart Formatting**: Optional LLM-based post-processing to remove filler words, correct grammar, format lists, and handle corrections (e.g. *"make it green, actually red"* -> *"red"*).
-*   **Abbreviation & Snippets**: Intercepts dictated text and replaces it on the fly with mapped snippets from `config/snippets.json` (e.g., *"my signature"* expands into a custom sign-off block).
-*   **Notepad Alt-Menu Fix**: Fast Win32 API detection checks if text is being pasted into Notepad and automatically simulates an `Esc` key press to dismiss the KeyTips menu triggered by releasing `Ctrl + Alt`.
+## Building the Windows app
 
-### 3. 🧠 Windows UI Automation (UIA) Auto-Correction & Custom Dictionary
-*   **Auto-Correction Detector**: If the user manually corrects a typo made by dictation within 15 seconds, a background UIA thread compares the before and after states using `difflib.SequenceMatcher`.
-*   **Dynamic Learning**: Successfully learned word mappings are persisted to settings and accompanied by a soft sound chime and a non-obtrusive notification card.
-*   **Dictionary Management Page**: A fully fledged Dictionary page in settings allows you to view learned mappings, delete incorrect mappings, manually add new mappings, or clear all mappings.
+To set everything up in one go, double-click `install.bat`. It installs the dependencies, offers to build the executable, creates Desktop and Start Menu shortcuts, offers to start the app at sign-in, and offers to run the health check.
 
-### 4. 🎛️ Unified Speech-To-Text (STT) Routing
-*   **Local Faster-Whisper**: Runs locally using optimized ONNX runtimes. Supports background model loading (e.g. `tiny`, `base`, `small`, `medium`, `large`) using daemon threads to keep the GUI responsive.
-*   **OpenAI Whisper API**: Performs cloud transcription via the `whisper-1` model using the user's OpenAI API key.
-*   **Deepgram Nova-2 API**: Low-latency REST API transcription with automatic language detection or targeted ISO-639-1 language selection.
-*   **Client Caching**: Reuses API client instances and connection pools to eliminate connection/SSL handshake overhead.
+To build by hand:
 
-### 5. 🤖 Intent Classification & LLM Brain
-*   **Models**: Supports Gemini (`gemini-3.1-flash-lite`, `gemini-3.1-pro`), OpenAI (`gpt-4o`, `gpt-4o-mini`), and local Ollama server models (`llama3`, `gemma`, etc.).
-*   **Visual Fallback (VLM)**: If a native click target cannot be resolved, Jarvis automatically takes a screenshot, sends it to Gemini to locate target coordinates [ymin, xmin, ymax, xmax], translates them to screen pixels, and clicks the button.
-*   **Multi-Turn Conversations**: Jarvis supports full context retention, allowing you to ask follow-up questions or execute sequential commands.
+```bat
+build.bat                    REM or: python build_exe.py
+python build_exe.py --onefile
+python build_exe.py --debug  REM keeps a console window for troubleshooting
+```
 
-### 6. 🌐 Browser DOM Automation & Chrome Extension
-*   **Local WebSocket/HTTP Bridge**: A local server running on port `5050` facilitates commands between the desktop application and the web extension.
-*   **Chrome Extension (Manifest V3)**: Content scripts execute smooth scrolling, CSS selector clicks, typing into textareas, and extracting page text.
-*   **DOM Context Extraction**: Scrapes up to 100 interactive elements (tags, placeholders, roles, hrefs) to supply Gemini with precise selectors for web automation.
+The default build is a folder at `dist\SmartJarvis\SmartJarvis.exe`. Zip that whole folder to share it. Rebuilding replaces `dist\SmartJarvis`, so keep your settings file somewhere else.
 
-### 7. ⏰ Timers, Alarms & Real-Time Date/Time Awareness
-*   **Real-Time Temporal Awareness**: Every command prompt is dynamically enriched with the exact date, day of the week, 12-hour time, and active background timers. Jarvis can accurately answer date/time queries (e.g. *"What day is it today?"*, *"What time is it?"*).
-*   **Background Timers & Alarms**: Ask Jarvis to start a timer (e.g. *"Set a 5 minute timer for pasta"*) or set an alarm (e.g. *"Set an alarm for 3:30 PM"*).
-*   **Active Status & Expiry Alerts**: Query remaining time anytime (e.g. *"How much time is left on my pasta timer?"*). Upon expiration, Jarvis plays audio chimes, displays a notification card, and speaks a voice alert.
+The build does not include your API key, your `config/settings.yaml`, or `config/.env`. Enter the key in Settings after the first launch. The build puts the example settings, scenarios, snippets, plugins and the browser extension next to the executable.
 
-### 8. ⚙️ App Startup on Computer Boot
-*   Configure Jarvis to launch silently on computer boot. The system writes a registry entry under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` to run the app in the background (`pythonw.exe` mode) on system startup.
+To (re)create shortcuts or change sign-in startup without rebuilding:
 
----
+```bat
+python installer\setup_windows.py                REM shortcuts only
+python installer\setup_windows.py --startup      REM also start at sign-in
+python installer\setup_windows.py --no-startup   REM remove the sign-in entry
+```
 
-## 🛠️ Codebase Structure
+## Upgrading from Jarvis Flow
 
-*   `main.py`: Entry point starting the CustomTkinter GUI and daemon backend threads.
-*   `core/ear.py`: Manages the wake-word detector (`OpenWakeWord`) and handles continuous microphones.
-*   `core/whisperflow.py`: Implements the `Ctrl + Alt` continuous dictation listener and pasting module.
-*   `core/whisper_engine.py`: Unified STT engine for Local Faster-Whisper, OpenAI, and Deepgram.
-*   `core/cursor_fx.py`: Handles low-level Windows user32 pointer manipulation safely.
-*   `core/sound_fx.py`: Native MCI-based (`mciSendStringW`) asynchronous audio player.
-*   `core/brain.py`: Core logic for VLM screen actions, LLM intent parsing, and UIA word correction monitoring.
-*   `core/hands.py`: Emulates mouse/keyboard and executes OS automation tasks.
-*   `gui/settings_page.py`: Interactive configurations (General, LLM, STT, Dictionary management).
+- Settings from Jarvis Flow v2 are migrated automatically on first run. If you want to keep the old file, back up `config/settings.yaml` first.
+- Suspicious dictionary entries from v2 (unrelated rewrites such as "client" to "applied") are moved to `dictation.dictionary_disabled` and not deleted. Review them there.
+- The OpenAI, Whisper (local and API), Gladia and Ollama providers have been removed. Use Gemini (default) or Deepgram for speech-to-text, and Gemini for the assistant.
+- The old `JarvisFlow` sign-in entry and the "Jarvis Flow" shortcuts are removed by `installer\setup_windows.py`.
 
----
+## License
 
-## 🚀 Getting Started
-
-### Prerequisites
-*   Windows OS (64-bit recommended)
-*   Python 3.10+
-*   Microphone and audio output
-
-### Installation (Developer Setup)
-1.  **Clone the Repository**:
-    ```bash
-    git clone https://github.com/Khalil-Alturk/jarvis-flow.git
-    cd jarvis-flow
-    ```
-2.  **Create and Activate Virtual Environment**:
-    ```bash
-    python -m venv venv
-    venv\Scripts\activate
-    ```
-3.  **Install Dependencies**:
-    ```bash
-    pip install -r requirements.txt
-    ```
-4.  **Configuration**:
-    *   Create a `config/.env` file with your Gemini/OpenAI API keys.
-    *   Custom cursors can be added to `config/cursors/` (e.g., `listening.ani`, `transcribing.ani`, `failed.ani`).
-5.  **Run**:
-    ```bash
-    python main.py
-    ```
-
----
-
-## 🧩 Chrome Extension Installation
-
-To enable browser DOM automation (for scrolling, clicking web elements, and reading page contents):
-1. Open Google Chrome and go to `chrome://extensions/`.
-2. Turn on **Developer mode** using the toggle switch in the top-right corner.
-3. Click the **Load unpacked** button in the top-left corner.
-4. Select the `extension/` folder inside the cloned `jarvis-flow` directory.
-5. The extension will automatically connect to the Jarvis Flow WebSocket server on port 5050.
-
----
-
-## 🎁 Getting a Free Deepgram API Key ($200 Credits)
-
-Deepgram is the fastest cloud speech-to-text service and offers **$200 in free credits** (no credit card required) when you sign up, which is enough for over **10,000 minutes** of high-speed transcription!
-
-Here is how to get your key:
-1. Go to the [Deepgram Console](https://console.deepgram.com/signup).
-2. Sign up using your GitHub or Google account.
-3. Create a new Project in the console.
-4. On the left sidebar, click **API Keys**.
-5. Click **Create Key**. Give it a name (e.g. `JarvisFlow`) and choose the `Administrator` or `Member` role, then click **Create Key**.
-6. Copy the generated key immediately (it won't be shown again).
-7. Open Jarvis Flow, navigate to the **Settings** page, click the **Speech-to-Text** tab, set Whisper Mode to `deepgram_api`, paste your key, and click **Save Settings** (or add it directly to `DEEPGRAM_API_KEY` in your environment variables/`.env` file).
-
----
-
-## 📦 How to Build Standalone EXE
-
-If you want to package the app into a single `.exe` file so that it runs without requiring Python:
-1. Locate the file **`build.bat`** in the root folder.
-2. **Double-click it** (or run `.\build.bat` in your PowerShell window).
-3. The script will automatically install `pyinstaller` and bundle all files.
-4. Once completed, your executable will be located in **`dist\JarvisFlow\JarvisFlow.exe`**.
-
----
-
-## 📄 License
-This project is licensed under the MIT License.
+No license file is included in this repository yet. Add a `LICENSE` file before you publish or distribute the project.

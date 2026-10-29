@@ -1,191 +1,267 @@
-const SERVER_URL = "http://localhost:5050";
+/**
+ * Jarvis Connector - MV3 service worker.
+ *
+ * Keeps a WebSocket open to the Jarvis desktop app (ws://127.0.0.1:5050) and
+ * executes request/response ops sent by it. DOM ops are injected into the tab
+ * with chrome.scripting.executeScript (see jarvisDom in content.js).
+ *
+ * Protocol (JSON text frames):
+ *   server -> ext: {type:"request", id, op, params}
+ *   ext -> server: {type:"response", id, ok:true, result} | {type:"response", id, ok:false, error}
+ *   ext -> server: {type:"hello", version, browser} on connect, {type:"ping"} every 20s
+ */
 
-// Use chrome.alarms to keep the service worker alive (MV3 service workers sleep after ~30s)
-chrome.alarms.create("jarvis-poll", { periodInMinutes: 0.05 }); // Every 3 seconds
+importScripts("content.js"); // defines jarvisDom
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "jarvis-poll") {
-    pollServer();
+const WS_URL = "ws://127.0.0.1:5050";
+const PING_INTERVAL_MS = 20000;
+const BACKOFF_START_MS = 1000;
+const BACKOFF_MAX_MS = 10000;
+const LOAD_TIMEOUT_MS = 6000;
+const WATCHDOG_ALARM = "jarvis-watchdog";
+
+let ws = null;
+let backoff = BACKOFF_START_MS;
+let pingTimer = null;
+let reconnectTimer = null;
+
+// ------------------------------------------------------------------ connection
+
+function browserName() {
+  const brands = navigator.userAgentData && navigator.userAgentData.brands;
+  if (brands && brands.length) {
+    const real = brands.filter((b) => !/not.?a.?brand|chromium/i.test(b.brand));
+    return (real[0] || brands[0]).brand;
   }
-});
+  return navigator.userAgent;
+}
 
-async function pollServer() {
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function stopPing() {
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, backoff);
+  backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
+}
+
+function connect() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  let sock;
   try {
-    const response = await fetch(`${SERVER_URL}/get_action`);
-    if (response.status === 200) {
-      const action = await response.json();
-      console.log("Received action from Jarvis:", action);
-      await handleAction(action);
+    sock = new WebSocket(WS_URL);
+  } catch (e) {
+    scheduleReconnect();
+    return;
+  }
+  ws = sock;
+
+  sock.onopen = () => {
+    backoff = BACKOFF_START_MS;
+    send({ type: "hello", version: chrome.runtime.getManifest().version, browser: browserName() });
+    stopPing();
+    // Regular traffic keeps the service worker alive (Chrome >= 116).
+    pingTimer = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS);
+  };
+  sock.onmessage = (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (e) {
+      return;
     }
-  } catch (err) {
-    // Server probably not running, just ignore
+    if (msg && msg.type === "request") handleRequest(msg);
+  };
+  sock.onclose = () => {
+    if (ws === sock) {
+      ws = null;
+      stopPing();
+      scheduleReconnect();
+    }
+  };
+  sock.onerror = () => { /* onclose follows */ };
+}
+
+async function handleRequest(msg) {
+  const { id, op } = msg;
+  try {
+    const handler = OPS[op];
+    if (!handler) throw new Error("Unknown op '" + op + "'.");
+    const result = await handler(msg.params || {});
+    send({ type: "response", id, ok: true, result: result === undefined ? null : result });
+  } catch (e) {
+    send({ type: "response", id, ok: false, error: String((e && e.message) || e) });
   }
 }
 
-async function handleAction(action) {
-  // Handle DOM snapshot request directly from background script
-  if (action.action === "get_dom") {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (!tabs || tabs.length === 0) {
-        postResult({ status: "error", message: "No active tab" });
-        return;
-      }
-      const activeTab = tabs[0];
-      
-      if (activeTab.url && (activeTab.url.startsWith("chrome://") || activeTab.url.startsWith("brave://"))) {
-        fetch(`${SERVER_URL}/post_dom`, {
-          method: "POST",
-          body: JSON.stringify({ url: activeTab.url, title: activeTab.title, elements: [] }),
-          headers: { "Content-Type": "application/json" }
-        }).catch(() => {});
-        return;
-      }
-      
-      chrome.scripting.executeScript({
-        target: { tabId: activeTab.id },
-        func: extractDomSnapshot
-      }, (results) => {
-        const snapshot = (results && results[0] && results[0].result) || { elements: [] };
-        snapshot.url = activeTab.url;
-        snapshot.title = activeTab.title;
-        
-        fetch(`${SERVER_URL}/post_dom`, {
-          method: "POST",
-          body: JSON.stringify(snapshot),
-          headers: { "Content-Type": "application/json" }
-        }).catch(() => {});
-      });
-    });
-    return;
-  }
+// -------------------------------------------------------------------- helpers
 
-  // --- URL detection helper ---
-  // Checks value, command, and selector fields for anything that looks like a URL
-  function extractUrl() {
-    const candidates = [action.value, action.command, action.selector].filter(Boolean);
-    for (const c of candidates) {
-      const trimmed = c.trim();
-      if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed;
-      // Match patterns like "youtube.com", "www.google.com", "instagram.com/explore"
-      if (/^(www\.)?[a-zA-Z0-9-]+\.[a-z]{2,}(\/\S*)?$/.test(trimmed)) return `https://${trimmed}`;
-    }
-    return null;
-  }
+const INTERNAL_URL = /^(chrome|edge|brave|opera|vivaldi|about|devtools|chrome-extension|chrome-search|view-source):/i;
 
-  // --- Privileged operations: navigate / open_tab ---
-  if (action.operation === "navigate" || action.operation === "open_tab") {
-    const url = extractUrl() || "";
-    if (!url) {
-      postResult({ status: "error", message: "Navigate/open_tab command missing target URL" });
-      return;
-    }
-    if (action.operation === "open_tab") {
-      chrome.tabs.create({ url });
-      postResult({ status: "success", message: `Opened new tab: ${url}` });
-    } else {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        if (tabs && tabs.length > 0) {
-          chrome.tabs.update(tabs[0].id, { url });
-        } else {
-          chrome.tabs.create({ url });
-        }
-        postResult({ status: "success", message: `Navigated to ${url}` });
-      });
-    }
-    return;
-  }
-
-  // --- Auto-detect URL navigation even if Gemini picked "type" or another operation ---
-  const detectedUrl = extractUrl();
-  if (detectedUrl) {
-    console.log("Jarvis: auto-detected URL navigation:", detectedUrl);
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs && tabs.length > 0) {
-        chrome.tabs.update(tabs[0].id, { url: detectedUrl });
-      } else {
-        chrome.tabs.create({ url: detectedUrl });
-      }
-      postResult({ status: "success", message: `Navigated to ${detectedUrl}` });
-    });
-    return;
-  }
-
-  // --- Legacy: window.location.href = '...' pattern ---
-  const command = action.command || "";
-  const urlMatch = command.match(/window\.location\.href\s*=\s*['"](.+?)['"]/);
-  if (urlMatch) {
-    const url = urlMatch[1];
-    console.log("Navigating active tab to:", url);
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs && tabs.length > 0) {
-        chrome.tabs.update(tabs[0].id, { url: url });
-        postResult({ status: "success", message: `Navigated to ${url}` });
-      }
-    });
-    return;
-  }
-  
-  // --- DOM manipulation: inject content script (only on real web pages) ---
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    if (!tabs || tabs.length === 0) return;
-    const activeTab = tabs[0];
-    
-    if (activeTab.url && (activeTab.url.startsWith("chrome://") || activeTab.url.startsWith("brave://"))) {
-      console.warn("Cannot inject into browser internal pages");
-      postResult({ status: "error", message: "Cannot run scripts on browser internal pages" });
-      return;
-    }
-    
-    chrome.scripting.executeScript({
-      target: { tabId: activeTab.id },
-      files: ['content.js']
-    }, () => {
-      chrome.tabs.sendMessage(activeTab.id, action, (response) => {
-        postResult(response || { status: "error", message: "No response from tab" });
-      });
-    });
-  });
+function normalizeUrl(raw) {
+  let url = String(raw || "").trim();
+  if (!url) throw new Error("Missing 'url'.");
+  if (/^(javascript|data|vbscript):/i.test(url)) throw new Error("Refusing to open a " + url.split(":")[0] + ": URL.");
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) || /^(about|mailto|file):/i.test(url)) return url;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url)) return "http://" + url;
+  return "https://" + url.replace(/^\/+/, "");
 }
 
-// Extracts a lightweight snapshot of interactive elements on the page
-function extractDomSnapshot() {
-  const elements = [];
-  const selectors = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [onclick]';
-  
-  document.querySelectorAll(selectors).forEach((el, i) => {
-    if (i >= 100) return; // Cap at 100 elements to stay within token limits
-    
-    const rect = el.getBoundingClientRect();
-    // Skip invisible elements
-    if (rect.width === 0 || rect.height === 0) return;
-    
-    const text = (el.textContent || "").trim().substring(0, 80);
-    const entry = {
-      tag: el.tagName.toLowerCase(),
-      text: text,
-      type: el.type || null,
-      id: el.id || null,
-      ariaLabel: el.getAttribute("aria-label") || null,
-      placeholder: el.placeholder || null,
-      href: el.href || null,
-      role: el.getAttribute("role") || null,
+async function activeTab(params) {
+  if (params && params.tabId !== undefined) return chrome.tabs.get(params.tabId);
+  let tabs = [];
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    tabs = await chrome.tabs.query({ active: true, windowId: win.id });
+  } catch (e) { /* fall back below */ }
+  if (!tabs.length) tabs = await chrome.tabs.query({ active: true });
+  if (!tabs.length) throw new Error("No active browser tab found.");
+  return tabs[0];
+}
+
+function waitForLoad(tabId, start) {
+  return new Promise((resolve) => {
+    const finish = () => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve();
     };
-    
-    // Remove null fields to save tokens
-    Object.keys(entry).forEach(k => { if (entry[k] === null) delete entry[k]; });
-    elements.push(entry);
+    const listener = (id, info) => {
+      if (id === tabId && info.status === "complete") finish();
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+    const timer = setTimeout(finish, LOAD_TIMEOUT_MS);
+    start().then((done) => done === true && finish(), finish);
   });
-  
-  return { elements: elements };
 }
 
-function postResult(result) {
-  fetch(`${SERVER_URL}/post_result`, {
-    method: "POST",
-    body: JSON.stringify(result),
-    headers: { "Content-Type": "application/json" }
-  }).catch(() => {});
+async function tabSummary(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  return { tabId: tab.id, url: tab.url || tab.pendingUrl || "", title: tab.title || "", status: tab.status };
 }
 
-// Also poll immediately on startup
-pollServer();
+/** Run a DOM op in the target tab and unwrap its {ok, result|error}. */
+async function runDom(domOp, params) {
+  const tab = await activeTab(params);
+  const url = tab.url || tab.pendingUrl || "";
+  if (INTERNAL_URL.test(url)) {
+    throw new Error("Cannot run DOM operations on a browser-internal page (" + url + "). Navigate to a normal website first.");
+  }
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: jarvisDom,
+      args: [domOp, params],
+    });
+  } catch (e) {
+    const message = String((e && e.message) || e);
+    // A click that navigates tears down the frame before the script reports back.
+    if (domOp === "click" && /frame|removed|context|closed|destroyed/i.test(message)) {
+      return { clicked: true, navigated: true };
+    }
+    throw new Error(message);
+  }
+  const out = results && results[0] && results[0].result;
+  if (!out) {
+    if (domOp === "click") return { clicked: true, navigated: true };
+    throw new Error("The page returned no result (it may have navigated).");
+  }
+  if (!out.ok) throw new Error(out.error);
+  return out.result;
+}
+
+// ------------------------------------------------------------------------ ops
+
+const OPS = {
+  get_page: (p) => runDom("get_page", p),
+  click: (p) => runDom("click", p),
+  type: (p) => runDom("type", p),
+  press_key: (p) => runDom("press_key", p),
+  scroll: (p) => runDom("scroll", p),
+  read_text: (p) => runDom("read_text", p),
+
+  async navigate(p) {
+    const url = normalizeUrl(p.url);
+    const tab = await activeTab(p);
+    await waitForLoad(tab.id, () => chrome.tabs.update(tab.id, { url }));
+    return tabSummary(tab.id);
+  },
+
+  async open_tab(p) {
+    const url = normalizeUrl(p.url);
+    const tab = await chrome.tabs.create({ url, active: true });
+    await waitForLoad(tab.id, async () => {
+      const t = await chrome.tabs.get(tab.id);
+      return t.status === "complete" && !t.pendingUrl;
+    });
+    return tabSummary(tab.id);
+  },
+
+  async close_tab(p) {
+    const tab = await activeTab(p);
+    await chrome.tabs.remove(tab.id);
+    return { closed: tab.id, title: tab.title || "", url: tab.url || "" };
+  },
+
+  async go_back(p) {
+    const tab = await activeTab(p);
+    await waitForLoad(tab.id, () => chrome.tabs.goBack(tab.id));
+    return tabSummary(tab.id);
+  },
+
+  async go_forward(p) {
+    const tab = await activeTab(p);
+    await waitForLoad(tab.id, () => chrome.tabs.goForward(tab.id));
+    return tabSummary(tab.id);
+  },
+
+  async reload(p) {
+    const tab = await activeTab(p);
+    await waitForLoad(tab.id, () => chrome.tabs.reload(tab.id));
+    return tabSummary(tab.id);
+  },
+
+  async list_tabs() {
+    const tabs = await chrome.tabs.query({});
+    return tabs.map((t) => ({ id: t.id, title: t.title || "", url: t.url || t.pendingUrl || "", active: !!t.active }));
+  },
+
+  async switch_tab(p) {
+    const query = String(p.query || "").trim().toLowerCase();
+    if (!query) throw new Error("Missing 'query'.");
+    const tabs = await chrome.tabs.query({});
+    const hit = tabs.find((t) => (t.title || "").toLowerCase().includes(query))
+      || tabs.find((t) => (t.url || "").toLowerCase().includes(query));
+    if (!hit) throw new Error("No open tab matches '" + p.query + "'.");
+    await chrome.tabs.update(hit.id, { active: true });
+    await chrome.windows.update(hit.windowId, { focused: true });
+    return { id: hit.id, title: hit.title || "", url: hit.url || "" };
+  },
+};
+
+// ------------------------------------------------------------------- lifecycle
+
+// The alarm only revives the socket if the worker was restarted; the WebSocket
+// traffic itself keeps the worker alive.
+chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === WATCHDOG_ALARM) connect();
+});
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+
+connect();

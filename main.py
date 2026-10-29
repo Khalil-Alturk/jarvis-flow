@@ -1,125 +1,134 @@
 """
-Smart Jarvis - Main Application Entry Point
---------------------------------------------
-This module serves as the primary entry point for the Smart Jarvis voice assistant.
-It loads configuration, initializes the core backend services in a background thread,
-and starts the CustomTkinter-based Graphical User Interface (GUI) on the main thread.
+Smart Jarvis - entry point
+--------------------------
+    python main.py              start the assistant with its GUI
+    python main.py --diagnose   check API keys, models, microphone and exit
+    python main.py --no-gui     run the assistant without the GUI (Ctrl+C to quit)
+
+Logs are written to logs/jarvis.log (rotated), including uncaught errors
+from any thread, so problems can be diagnosed after the fact.
 """
 
+import argparse
 import logging
-from dotenv import load_dotenv
+import logging.handlers
+import os
+import sys
 import threading
 
-# Configure system-wide logging format
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
 
-# Load environment variables from default locations
-load_dotenv()
-load_dotenv("config/.env")
-
-# Import system modules
-from core.ear import Ear
-from core.brain import Brain
-from core.hands import Hands
-from core.memory import Memory
-from core.mouth import Mouth
-from core.server import start_server_thread
-from core.state import AppState
-from core.scenarios import ScenarioManager
-from core.config_loader import Config
-from gui.app import App
-
-def run_backend(app_state, scenario_manager, config):
-    """
-    Initializes and runs the Jarvis backend components.
-    
-    This function is executed inside a daemon thread to prevent blocking
-    the GUI loop. It sets up the speech engine, wake-word detector,
-    hands automation library, local text-to-speech, and begins listening.
-    
-    Parameters:
-        app_state (AppState): Thread-safe system status manager.
-        scenario_manager (ScenarioManager): Manager for custom execution sequences.
-        config (Config): Configuration manager reading from settings.yaml.
-    """
-    logger.info("Initializing Jarvis Flow Backend...")
-    
-    # Initialize Core Modules
-    memory = Memory(config=config)
-    
-    from core.timer_manager import TimerManager
-    timer_manager = TimerManager(app_state=app_state)
-    
-    hands = Hands(timer_manager=timer_manager)
-    mouth = Mouth()
-    
-    # Pass mouth reference to timer_manager for spoken expiry alerts
-    timer_manager.mouth = mouth
-    
-    # Initialize the LLM intent processing engine
-    brain = Brain(
-        memory=memory,
-        hands=hands,
-        mouth=mouth,
-        app_state=app_state,
-        scenario_manager=scenario_manager,
-        config=config
-    )
-    
-    # Initialize Speech-To-Text engines
-    from core.whisper_engine import WhisperEngine
-    whisper_engine = WhisperEngine(config=config, app_state=app_state)
-    
-    # Initialize continuous wake word listener
-    ear = Ear(brain=brain, app_state=app_state, config=config, whisper_engine=whisper_engine)
-    
-    # Initialize hotkey dictation system (Ctrl+Alt)
-    from core.whisperflow import WhisperFlow
-    whisper_flow = WhisperFlow(app_state=app_state, config=config, whisper_engine=whisper_engine, brain=brain)
-    
-    # Start the WebSockets bridge server for Chrome DOM manipulation
-    start_server_thread()
-    
-    logger.info("Jarvis Flow is now listening...")
+def _prepare_environment() -> str:
+    # Windows Startup launches apps with System32 as the working directory.
+    app_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    os.chdir(app_dir)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     try:
-        ear.start_listening()
-    except Exception as e:
-        logger.error(f"Backend stopped due to an error: {e}")
+        import ctypes
 
-def main():
-    """
-    Main application setup and startup.
-    
-    Loads configuration settings, creates system status objects,
-    spawns the backend daemon thread, and kicks off the GUI on the main thread.
-    """
-    logger.info("Starting Jarvis Flow GUI...")
-    
-    # Initialize thread-safe configuration and global app state
-    app_state = AppState()
-    scenario_manager = ScenarioManager()
+        # Per-monitor DPI awareness: screenshots and mouse clicks use the same physical pixels.
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    load_dotenv(os.path.join(app_dir, "config", ".env"))
+    return app_dir
+
+
+def _setup_logging(verbose: bool = False):
+    os.makedirs("logs", exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    file_handler = logging.handlers.RotatingFileHandler(os.path.join("logs", "jarvis.log"), maxBytes=2_000_000,
+                                                        backupCount=3, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    root.addHandler(file_handler)
+    root.addHandler(console)
+    for noisy in ("httpx", "httpcore", "websockets", "urllib3", "google_genai", "comtypes", "PIL"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    def log_uncaught(exc_type, exc, tb):
+        logging.getLogger("crash").critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+    sys.excepthook = log_uncaught
+    threading.excepthook = lambda args: log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def _single_instance() -> object | None:
+    """Returns a mutex handle, or None if another Jarvis is already running."""
+    try:
+        import win32api
+        import win32event
+        import winerror
+
+        handle = win32event.CreateMutex(None, False, "SmartJarvisSingleInstance")
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            return None
+        return handle
+    except Exception:
+        return object()  # can't check; allow running
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Smart Jarvis desktop voice assistant")
+    parser.add_argument("--diagnose", action="store_true", help="run health checks and exit")
+    parser.add_argument("--no-gui", action="store_true", help="run without the GUI")
+    parser.add_argument("--verbose", action="store_true", help="debug logging")
+    args = parser.parse_args()
+
+    _prepare_environment()
+    _setup_logging(args.verbose)
+    log = logging.getLogger("main")
+
+    if args.diagnose:
+        from core.diagnostics import main as diagnose
+
+        return diagnose()
+
+    mutex = _single_instance()
+    if mutex is None:
+        log.error("Smart Jarvis is already running.")
+        return 1
+
+    from core.config_loader import Config
+    from core.runtime import Jarvis
+
     config = Config()
-    
-    # Start the backend services in a background daemon thread
-    backend_thread = threading.Thread(
-        target=run_backend,
-        args=(app_state, scenario_manager, config),
-        daemon=True
-    )
-    backend_thread.start()
-    
-    # Initialize and execute GUI main loop (must run on the main thread)
-    app = App(app_state, scenario_manager, config)
-    
-    def on_closing():
-        logger.info("Initiating graceful shutdown...")
-        import os
+    jarvis = Jarvis(config)
+    jarvis.start()
+
+    if args.no_gui:
+        log.info("Running without GUI. Press Ctrl+C to quit.")
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass
+        jarvis.shutdown()
+        return 0
+
+    from gui.app import App
+
+    app = App(jarvis)
+
+    def on_close():
+        jarvis.shutdown()
         app.destroy()
-        os._exit(0)
-        
-    app.protocol("WM_DELETE_WINDOW", on_closing)
-    app.mainloop()
+
+    app.protocol("WM_DELETE_WINDOW", on_close)
+    try:
+        app.mainloop()
+    finally:
+        jarvis.shutdown()
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

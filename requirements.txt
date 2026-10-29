@@ -1,21 +1,29 @@
-openwakeword
-SpeechRecognition
-soundfile
-pywinauto
-pyautogui
-mem0ai
-pyyaml
-requests
-pyaudio
-google-genai
-python-dotenv
-pyttsx3
-pillow
-customtkinter
-pynput
-pyperclip
-sounddevice
-scipy
-openai
-faster-whisper
-deepgram-sdk
+# Smart Jarvis runtime dependencies (Windows, Python 3.10+)
+
+# Gemini (assistant, speech-to-text, text-to-speech, vision).
+# google-genai 2.34+ requires Python 3.11.
+google-genai>=2.3,<2.34; python_version < "3.11"
+google-genai>=2.3; python_version >= "3.11"
+
+# Audio
+sounddevice>=0.4.6
+numpy>=1.24
+scipy>=1.10
+openwakeword>=0.6.0
+
+# Networking (Deepgram streaming + browser extension bridge)
+websockets>=13.0
+requests>=2.31
+
+# Windows automation
+pywin32>=306
+comtypes>=1.2
+pynput>=1.7.6
+pyperclip>=1.8
+pyautogui>=0.9.54
+pillow>=10.0
+
+# App
+customtkinter>=5.2
+pyyaml>=6.0
+python-dotenv>=1.0

@@ -166,9 +166,15 @@ models/
 db/
 *.db
 
-# User local settings & credentials
+# User-specific settings, secrets and memory (never commit)
 config/settings.yaml
+config/*.tmp
+config/memory.json
 config/.env
+.env
+
+# Runtime logs (logs/jarvis.log plus rotated backups)
+logs/
 
 # Temporary scratch scripts
 scratch/
