@@ -236,9 +236,11 @@ class AudioRecorder:
         self.queue: queue.Queue = queue.Queue()
         self.chunks: list[bytes] = []
         self._token = None
+        self.preroll_blocks = 0
         if include_preroll:
             for block in hub.preroll():
                 self._on_block(block)
+            self.preroll_blocks = len(self.chunks)
 
     def _on_block(self, data: bytes):
         self.chunks.append(data)
@@ -254,10 +256,30 @@ class AudioRecorder:
             self._token = None
         return b"".join(self.chunks)
 
+    @property
+    def live_ms(self) -> int:
+        """Milliseconds of audio the microphone delivered after start() (pre-roll excluded)."""
+        return (len(self.chunks) - self.preroll_blocks) * BLOCK_SAMPLES * 1000 // SAMPLE_RATE
+
 
 def rms(data: bytes) -> float:
     samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
     return float(np.sqrt(np.mean(samples ** 2)) / 32768.0) if len(samples) else 0.0
+
+
+def peak_block_rms(pcm: bytes, block_bytes: int = BLOCK_BYTES) -> float:
+    """Loudest 80 ms block's RMS (0..1). ~0 means the microphone delivered silence."""
+    if not pcm:
+        return 0.0
+    usable = len(pcm) - len(pcm) % 2
+    samples = np.frombuffer(pcm[:usable], dtype=np.int16).astype(np.float32)
+    n = block_bytes // 2
+    peak = 0.0
+    for i in range(0, len(samples), n):
+        block = samples[i:i + n]
+        if len(block):
+            peak = max(peak, float(np.sqrt(np.mean(block ** 2)) / 32768.0))
+    return peak
 
 
 def pcm_to_wav(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:

@@ -319,3 +319,11 @@ def test_response_text_ignores_function_call_parts():
     fc = types.Part(function_call=types.FunctionCall(id="1", name="x", args={}))
     resp = types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[fc]))])
     assert response_text(resp) == ""
+
+
+def test_interactions_status_code_errors_are_mapped():
+    class InteractionsError(Exception):
+        status_code = 503
+
+    err = gc.describe_error(InteractionsError("Error code: 503 - gemini-3.5-transcribe is currently experiencing high demand"), "m")
+    assert "overloaded" in err.user_message and err.retryable

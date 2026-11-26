@@ -12,41 +12,53 @@ If that model fails, a general Flash model is asked to transcribe instead.
 
 import base64
 import logging
+import re
 
 import requests
 from google.genai import types
 
 from core.audio import pcm_to_wav
-from core.gemini_client import describe_error, generate_content, get_client, response_text
+from core.gemini_client import describe_error, generate_content, get_interactions, response_text
 from core.stt.base import STTError
 from core.stt.deepgram_live import build_query
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite"
+TRANSCRIBE_TIMEOUT_SECONDS = 15.0
+# Non-speech markers models emit for noise/music, e.g. "<noise>", "[music]", "(silence)".
+_NON_SPEECH_TAG = re.compile(r"<[^<>]{1,24}>|\[[^\[\]]{1,24}\]|\((?:noise|silence|music|inaudible|no speech)\)", re.I)
+
+
+def clean_transcript(text: str) -> str:
+    """Drops non-speech tags so "<noise>" is never pasted or run as a command."""
+    return " ".join(_NON_SPEECH_TAG.sub(" ", text or "").split())
 
 
 def transcribe_gemini(pcm: bytes, api_key: str, model: str = "gemini-3.5-transcribe", mode: str = "smart",
                       language: str | None = None, vocabulary: list[str] | None = None) -> str:
     wav = pcm_to_wav(pcm)
-    client = get_client(api_key)
     transcription_config = {"mode": mode if mode in ("smart", "verbatim") else "smart"}
     if language:
         transcription_config["language_codes"] = [language]
     if vocabulary:
         transcription_config["custom_vocabulary"] = list(dict.fromkeys(vocabulary))[:200]
+    primary_error = None
     try:
-        interaction = client.interactions.create(
+        interaction = get_interactions(api_key, TRANSCRIBE_TIMEOUT_SECONDS).create(
             model=model,
             input=[{"type": "audio", "data": base64.b64encode(wav).decode("ascii"), "mime_type": "audio/wav"}],
             generation_config={"transcription_config": transcription_config},
         )
-        return (getattr(interaction, "output_text", None) or "").strip()
+        # An empty result is trusted: asking a general model to "transcribe" noise makes it
+        # invent words ("alarm clock", "call" for a tone or chime in tests, Nov 2026).
+        return clean_transcript(getattr(interaction, "output_text", None) or "")
     except Exception as exc:
-        err = describe_error(exc, model)
-        logger.warning(f"{model} transcription failed ({err.user_message}); trying {FALLBACK_TRANSCRIBE_MODEL}.")
+        primary_error = describe_error(exc, model)
+        logger.warning(f"{model} transcription failed ({primary_error.user_message}); trying {FALLBACK_TRANSCRIBE_MODEL}.")
 
-    prompt = "Transcribe this audio exactly. Output only the transcript, or nothing if there is no speech."
+    prompt = ("Transcribe the spoken words in this audio exactly. Output only the transcript. "
+              "If there is no human speech (silence, noise, tones, music), output nothing at all.")
     if language:
         prompt += f" The language is {language}."
     if vocabulary:
@@ -56,10 +68,14 @@ def transcribe_gemini(pcm: bytes, api_key: str, model: str = "gemini-3.5-transcr
             api_key, FALLBACK_TRANSCRIBE_MODEL,
             [prompt, types.Part.from_bytes(data=wav, mime_type="audio/wav")],
             types.GenerateContentConfig(temperature=0.0),
+            retries=0, timeout=TRANSCRIBE_TIMEOUT_SECONDS,
         )
-        return response_text(response)
+        return clean_transcript(response_text(response))
     except Exception as exc:
-        raise STTError(describe_error(exc, FALLBACK_TRANSCRIBE_MODEL).user_message) from exc
+        fallback_error = describe_error(exc, FALLBACK_TRANSCRIBE_MODEL).user_message
+        if primary_error is not None and primary_error.user_message != fallback_error:
+            raise STTError(f"{primary_error.user_message} The backup model failed too: {fallback_error}") from exc
+        raise STTError(fallback_error) from exc
 
 
 def transcribe_deepgram(pcm: bytes, api_key: str, model: str = "nova-3", language: str | None = None,

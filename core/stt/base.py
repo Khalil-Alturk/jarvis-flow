@@ -25,6 +25,7 @@ class STTError(Exception):
 class StreamingSession(ABC):
     def __init__(self):
         self.error: str | None = None
+        self.timed_out = False  # finish() gave up before the provider confirmed the final transcript
         self.on_speech_end = None  # callable() or None
         self._segments: list[str] = []
         self._partial = ""
@@ -63,6 +64,12 @@ class StreamingSession(ABC):
 
     def partial_text(self) -> str:
         return self.transcript(include_partial=True)
+
+    def diagnostics(self) -> dict:
+        """Session state for the per-turn log line (what the provider did or didn't do)."""
+        with self._lock:
+            segments = len(self._segments)
+        return {"segments": segments, "timed_out": self.timed_out, "error": self.error}
 
     def _speech_ended(self):
         callback = self.on_speech_end

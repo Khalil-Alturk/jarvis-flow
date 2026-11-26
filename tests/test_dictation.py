@@ -223,8 +223,43 @@ def test_nothing_recognised_reports_failure_and_pastes_nothing(rig):
     rig.build(FakeSession(""), batch="")
     rig.dictate()
     assert rig.hands.calls == []
-    assert ("failed", "I didn't catch anything.") in rig.events
+    assert ("failed", "I didn't catch anything (the transcriber returned no text). Try again a little louder.") in rig.events
     assert rig.state.status == "Idle"
+    entry = rig.state.history[-1]
+    assert entry["results"][0]["status"] == "error" and "didn't catch" in entry["results"][0]["action"]
+
+
+def test_stream_error_with_empty_batch_is_shown(rig):
+    rig.build(FakeSession("", error="Gemini Live hit a server error. Try again."), batch="")
+    rig.dictate()
+    assert ("error", "Live transcription failed: Gemini Live hit a server error. Try again.") in rig.events
+    assert rig.state.last_error.startswith("Live transcription failed")
+
+
+def test_timed_out_stream_prefers_whole_clip_transcript(rig):
+    session = FakeSession("partial words")
+    session.timed_out = True
+    rig.build(session, batch="the full sentence")
+    rig.dictate()
+    assert rig.hands.calls[0][1][0] == "The full sentence"
+
+
+def test_timed_out_stream_partial_used_when_batch_empty(rig):
+    session = FakeSession("partial words")
+    session.timed_out = True
+    rig.build(session, batch="")
+    rig.dictate()
+    assert rig.hands.calls[0][1][0] == "Partial words"
+
+
+def test_busy_hotkey_press_is_reported(rig):
+    rig.build(FakeSession("x"))
+    with rig.dictation._busy:
+        for _ in range(5):  # key auto-repeat while held
+            rig.press()
+    assert not rig.dictation.is_recording
+    busy = [e for e in rig.events if e == ("failed", "Still finishing the previous dictation. Try again in a moment.")]
+    assert len(busy) == 1
 
 
 def test_batch_error_is_surfaced(rig):
@@ -289,7 +324,7 @@ def test_paste_failure_is_reported_and_state_recovers(rig):
     rig.hands.raise_on["paste_text"] = RuntimeError("clipboard locked")
     rig.build(FakeSession("hello"))
     rig.dictate()
-    assert ("error", "clipboard locked") in rig.events
+    assert ("error", "Dictation failed: clipboard locked") in rig.events
     assert rig.state.status == "Idle"
     assert rig.learner.watched == []
 

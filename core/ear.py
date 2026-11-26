@@ -22,7 +22,7 @@ import numpy as np
 
 from core import cursor_fx, sound_fx
 from core.audio import AudioRecorder, rms
-from core.stt import STTError
+from core.stt import finalize_turn
 
 logger = logging.getLogger(__name__)
 
@@ -128,20 +128,16 @@ class Ear:
                 self.app_state.status = "Listening"
                 self.app_state.notify_event("listening", "Command")
 
-            text = self._capture_command()
+            text, reason, is_error = self._capture_command()
             cursor_fx.restore_cursor()
             if not text:
-                sound_fx.play_sound("deactivation")
-                if self.app_state:
-                    self.app_state.status = "Idle"
-                    self.app_state.notify_event("done", "")
+                self._report_nothing(reason, is_error)
                 return
             self.brain.process_command(text)
-        except Exception:
+        except Exception as e:
             logger.exception("Voice command failed")
             cursor_fx.restore_cursor()
-            if self.app_state:
-                self.app_state.status = "Idle"
+            self._report_nothing(f"Voice command failed: {e}", True)
         finally:
             # Drop audio that queued up while we were busy so it can't re-trigger.
             while not self._blocks.empty():
@@ -153,7 +149,24 @@ class Ear:
                 self.model.reset()
             self._busy.clear()
 
-    def _capture_command(self) -> str:
+    def _report_nothing(self, reason: str, is_error: bool):
+        """Says why no command ran (overlay, banner, History) instead of a silent "Done"."""
+        if self.app_state:
+            self.app_state.status = "Idle"
+        if is_error:
+            sound_fx.play_sound("failed")
+            if self.mouth:
+                self.mouth.speak(reason)
+            if self.app_state:
+                self.app_state.add_history("(voice command)", "Command", [{"status": "error", "action": reason}])
+                self.app_state.notify_event("error", reason)
+        else:
+            sound_fx.play_sound("deactivation")
+            if self.app_state:
+                self.app_state.notify_event("failed", reason or "I didn't hear a command.")
+
+    def _capture_command(self) -> tuple[str, str, bool]:
+        """Returns (text, reason-if-empty, reason-is-an-error)."""
         no_speech_timeout = float(self.config.get("wake_word.no_speech_timeout", 6.0))
         max_seconds = float(self.config.get("wake_word.max_command_seconds", 20.0))
         speech_end = threading.Event()
@@ -166,6 +179,10 @@ class Ear:
         started = time.monotonic()
         heard_speech = False
         last_voice = started
+        first_voice_ms = None   # when local energy first crossed the speech gate
+        early_peak = 0.0        # loudest block in the first 0.5 s (activation sound / wake word tail?)
+        end_cause = "max_seconds"
+        stream_error = None
         try:
             while True:
                 try:
@@ -176,19 +193,26 @@ class Ear:
                 if block is not None:
                     if session is not None:
                         session.send_audio(block)
-                    if rms(block) > SPEECH_RMS:
+                    level = rms(block)
+                    if now - started < 0.5:
+                        early_peak = max(early_peak, level)
+                    if level > SPEECH_RMS:
+                        if not heard_speech:
+                            first_voice_ms = round((now - started) * 1000)
                         heard_speech = True
                         last_voice = now
                 if heard_speech and (speech_end.is_set() or now - last_voice > END_SILENCE_SECONDS):
+                    end_cause = "server_vad" if speech_end.is_set() else "local_silence"
                     break
                 if not heard_speech and now - started > no_speech_timeout and not speech_end.is_set():
-                    logger.info("No command heard.")
+                    logger.info(f"No command heard (loudest early block {early_peak:.4f}).")
                     if session is not None:
                         session.close()
-                    return ""
+                    return "", "I didn't hear a command.", False
                 if now - started > max_seconds:
                     break
                 if session is not None and session.error:
+                    stream_error = session.error
                     logger.warning(f"Streaming STT failed: {session.error}")
                     session.close()
                     session = None
@@ -198,19 +222,13 @@ class Ear:
         if self.app_state:
             self.app_state.status = "Transcribing"
             self.app_state.notify_event("transcribing", "")
-        text = ""
-        if session is not None:
-            text = session.finish(timeout=float(self.config.get("stt.final_timeout", 3.0)))
-            session.close()
-        if not text:
-            try:
-                text = self.stt.transcribe(pcm)
-            except STTError as e:
-                sound_fx.play_sound("failed")
-                if self.mouth:
-                    self.mouth.speak(str(e))
-                if self.app_state:
-                    self.app_state.notify_event("error", str(e))
-                return ""
-        logger.info(f"Heard: {text!r}")
-        return text.strip()
+        extra = {"end": end_cause, "first_voice_ms": first_voice_ms, "early_peak_rms": round(early_peak, 4)}
+        if stream_error:
+            extra["stream_error"] = stream_error
+        result = finalize_turn(
+            self.stt, session, pcm, float(self.config.get("stt.final_timeout", 3.0)),
+            device=getattr(self.audio, "device_description", ""), kind="Command", extra=extra,
+        )
+        if result.text:
+            logger.info(f"Heard: {result.text!r}")
+        return result.text.strip(), result.reason, result.is_error

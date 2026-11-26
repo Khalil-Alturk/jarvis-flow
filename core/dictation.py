@@ -21,7 +21,7 @@ from core import cursor_fx, sound_fx
 from core.audio import AudioRecorder
 from core.hands import mask_alt
 from core.local_formatter import LocalFormatter
-from core.stt import STTError
+from core.stt import finalize_turn
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,7 @@ class Dictation:
         self._recording = False
         self._busy = threading.Lock()
         self._cancelled = False
+        self._busy_reported = False  # held keys auto-repeat: say "still busy" once per busy period
         self._recorder: AudioRecorder | None = None
         self._session = None
         self._feeder: threading.Thread | None = None
@@ -148,8 +149,13 @@ class Dictation:
     # ---------------------------------------------------------- recording
     def _start_recording(self):
         if self._busy.locked():
-            logger.info("Previous dictation still processing; ignoring hotkey.")
+            if not self._busy_reported:
+                self._busy_reported = True
+                logger.warning("Previous dictation still processing; ignoring hotkey.")
+                if self.app_state:
+                    self.app_state.notify_event("failed", "Still finishing the previous dictation. Try again in a moment.")
             return
+        self._busy_reported = False
         self._recording = True
         self._cancelled = False
         mask_alt()  # releasing an Alt-based hotkey must not open the focused app's menu bar
@@ -203,11 +209,15 @@ class Dictation:
                     self.app_state.status = "Transcribing"
                     self.app_state.notify_event("transcribing", "")
                 t_up = time.perf_counter()
-                text, source = self._transcribe(session, pcm)
+                result = finalize_turn(
+                    self.stt, session, pcm, float(self.config.get("stt.final_timeout", 3.0)),
+                    held_ms=round(held * 1000), live_audio_ms=recorder.live_ms,
+                    device=getattr(self.audio, "device_description", ""), kind="Dictation",
+                )
+                text, source = result.text, result.source
                 t_stt = time.perf_counter()
                 if not text:
-                    self._end("Idle", "failed", "I didn't catch anything.")
-                    sound_fx.play_sound("failed")
+                    self._fail(result.reason, result.is_error)
                     return
                 formatted = self._format(text)
                 if not formatted:
@@ -227,25 +237,14 @@ class Dictation:
                 self._end("Idle", "done", formatted)
             except Exception as e:
                 logger.exception("Dictation failed")
-                sound_fx.play_sound("failed")
-                self._end("Idle", "error", str(e))
+                self._fail(f"Dictation failed: {e}", True)
 
-    def _transcribe(self, session, pcm: bytes) -> tuple[str, str]:
-        text = ""
-        if session is not None:
-            text = session.finish(timeout=float(self.config.get("stt.final_timeout", 3.0)))
-            if session.error:
-                logger.warning(f"Streaming STT error: {session.error}")
-            session.close()
-            if text:
-                return text, f"{self.stt.provider} streaming"
-        try:
-            text = self.stt.transcribe(pcm)
-        except STTError as e:
-            if self.app_state:
-                self.app_state.notify_event("error", str(e))
-            return "", "none"
-        return text, f"{self.stt.provider} batch"
+    def _fail(self, reason: str, is_error: bool):
+        """Shows why nothing was pasted (overlay, dashboard banner, History) instead of failing silently."""
+        sound_fx.play_sound("failed")
+        if self.app_state:
+            self.app_state.add_history("(nothing pasted)", "Dictation", [{"status": "error", "action": reason}])
+        self._end("Idle", "error" if is_error else "failed", reason)
 
     def _format(self, text: str) -> str:
         if self.config.get("dictation.formatting", "instant") == "smart" and self.brain is not None:

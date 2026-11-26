@@ -53,6 +53,32 @@ def get_client(api_key: str, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> genai.
         return client
 
 
+_interaction_resources: dict[tuple[str, float], object] = {}
+
+
+def get_interactions(api_key: str, timeout: float = DEFAULT_TIMEOUT_SECONDS):
+    """
+    `client.interactions` with SDK retries turned off and a hard timeout.
+
+    The Interactions client retries 503s by itself, honouring the server's
+    `retry-after` (30 s), up to 3 times: one overloaded transcription request
+    blocked dictation for ~100 s. Callers do their own fallback instead.
+    """
+    client = get_client(api_key, timeout)
+    cache_key = (api_key, float(timeout))
+    with _clients_lock:
+        resource = _interaction_resources.get(cache_key)
+        if resource is None:
+            try:
+                # `_client` is private SDK API (google-genai 2.x); fall back to the default resource if it moves.
+                resource = client.interactions._client.with_options(max_retries=0, timeout=timeout).interactions
+            except AttributeError:
+                logger.warning("Couldn't disable Interactions SDK retries; requests may block on 503s.")
+                resource = client.interactions
+            _interaction_resources[cache_key] = resource
+        return resource
+
+
 def thinking_config(model: str, level: str | None = "minimal") -> types.ThinkingConfig | None:
     """
     Builds the lowest-latency thinking config the model accepts.
@@ -79,6 +105,8 @@ def describe_error(exc: Exception, model: str | None = None) -> GeminiError:
         return exc
     text = str(exc)
     code = getattr(exc, "code", None)
+    if not isinstance(code, int):
+        code = getattr(exc, "status_code", None)  # Interactions API errors use `status_code`
     where = f" ({model})" if model else ""
 
     if isinstance(exc, genai_errors.APIError) or code is not None:
@@ -88,6 +116,9 @@ def describe_error(exc: Exception, model: str | None = None) -> GeminiError:
             return GeminiError(f"The Gemini model{where} doesn't exist or was retired. Pick another model in Settings.", cause=exc)
         if code == 429 or "RESOURCE_EXHAUSTED" in text:
             return GeminiError("Gemini rate limit or quota reached. Wait a moment or check your plan.", retryable=True, cause=exc)
+        if code == 503 and "high demand" in text:
+            return GeminiError(f"Gemini{where} is overloaded right now (high demand). Try again shortly.",
+                               retryable=True, cause=exc)
         if code == 504 or "DEADLINE_EXCEEDED" in text:
             return GeminiError(f"Gemini{where} took too long to answer (it may be overloaded).", retryable=True, cause=exc)
         if code in (500, 502, 503) or "UNAVAILABLE" in text or "INTERNAL" in text:

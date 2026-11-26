@@ -80,7 +80,8 @@ class GeminiLiveSession(StreamingSession):
             while not self._is_complete():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    logger.warning("Gemini Live: timed out waiting for the final transcript.")
+                    self.timed_out = True
+                    logger.warning(f"Gemini Live: timed out waiting for the final transcript. State: {self.diagnostics()}")
                     break
                 self._state.wait(timeout=min(remaining, 0.05))
         return self.transcript()
@@ -94,6 +95,19 @@ class GeminiLiveSession(StreamingSession):
     @property
     def connected(self) -> bool:
         return self._connected.is_set()
+
+    def diagnostics(self) -> dict:
+        info = super().diagnostics()
+        info.update(
+            connected=self._connected.is_set(),
+            connect_ms=round(self.t_connected * 1000) if self.t_connected is not None else None,
+            voiced=self._voiced,           # we sent audio loud enough to be speech
+            vad_seen=self._activity_seen,  # the server's VAD reacted at all
+            speech_active=self._speech_active,
+            vad_end_after_stop=self._activity_end_after_stream_end,
+            ms_since_stop=round((time.monotonic() - self._ended_at) * 1000) if self._ended_at else None,
+        )
+        return info
 
     # ---------------------------------------------------------- internals
     def _is_complete(self) -> bool:

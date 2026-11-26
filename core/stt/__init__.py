@@ -18,10 +18,11 @@ from core.stt.base import STTError, StreamingSession
 from core.stt.batch import transcribe_deepgram, transcribe_gemini
 from core.stt.deepgram_live import DeepgramLiveSession
 from core.stt.gemini_live import GeminiLiveSession
+from core.stt.turn import TurnResult, finalize_turn
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["SpeechToText", "StreamingSession", "STTError"]
+__all__ = ["SpeechToText", "StreamingSession", "STTError", "TurnResult", "finalize_turn"]
 
 MIN_PCM_BYTES = 16000 * 2 // 5  # 200 ms
 
@@ -63,6 +64,7 @@ class SpeechToText:
                 self.last_error = "No Gemini API key is configured. Add it in Settings, on the General tab."
                 return None
             session = GeminiLiveSession(key, model=self.config.get("stt.gemini_live_model"))
+        self.last_error = None
         session.start()
         return session
 
@@ -94,5 +96,7 @@ class SpeechToText:
             except STTError as e:
                 logger.warning(f"{provider} batch transcription failed: {e}")
                 errors.append(str(e))
+        if len(errors) > 1:
+            logger.warning(f"Every speech-to-text provider failed: {errors}")
         self.last_error = errors[0] if errors else "No speech-to-text provider is configured. Add a Gemini API key."
         raise STTError(self.last_error)

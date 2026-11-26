@@ -237,7 +237,7 @@ class FakeInteractions:
 
 def test_transcribe_gemini_interactions_success(monkeypatch):
     inter = FakeInteractions("  hello there  ")
-    monkeypatch.setattr(batch, "get_client", lambda key: SimpleNamespace(interactions=inter))
+    monkeypatch.setattr(batch, "get_interactions", lambda key, timeout: inter)
     out = batch.transcribe_gemini(PCM, "k", mode="bogus", language="en-US", vocabulary=["A", "A", "B"])
     assert out == "hello there"
     cfg = inter.kwargs["generation_config"]["transcription_config"]
@@ -249,7 +249,7 @@ def test_transcribe_gemini_interactions_success(monkeypatch):
 def test_transcribe_gemini_falls_back_to_flash_model(monkeypatch):
     from google.genai import types
 
-    monkeypatch.setattr(batch, "get_client", lambda key: SimpleNamespace(interactions=FakeInteractions(RuntimeError("down"))))
+    monkeypatch.setattr(batch, "get_interactions", lambda key, timeout: FakeInteractions(RuntimeError("down")))
     seen = {}
 
     def fake_generate(api_key, model, contents, config=None, **kw):
@@ -263,7 +263,7 @@ def test_transcribe_gemini_falls_back_to_flash_model(monkeypatch):
 
 
 def test_transcribe_gemini_both_fail_raises_stterror(monkeypatch):
-    monkeypatch.setattr(batch, "get_client", lambda key: SimpleNamespace(interactions=FakeInteractions(RuntimeError("down"))))
+    monkeypatch.setattr(batch, "get_interactions", lambda key, timeout: FakeInteractions(RuntimeError("down")))
 
     def boom(*a, **k):
         raise RuntimeError("Connection reset")
@@ -271,6 +271,43 @@ def test_transcribe_gemini_both_fail_raises_stterror(monkeypatch):
     monkeypatch.setattr(batch, "generate_content", boom)
     with pytest.raises(STTError, match="internet connection"):
         batch.transcribe_gemini(PCM, "k")
+
+
+def test_transcribe_gemini_empty_text_is_trusted_even_for_loud_audio(monkeypatch):
+    import numpy as np
+
+    def never(*a, **k):
+        raise AssertionError("a general model must not be asked to transcribe noise")
+
+    monkeypatch.setattr(batch, "get_interactions", lambda key, timeout: FakeInteractions(""))
+    monkeypatch.setattr(batch, "generate_content", never)
+    assert batch.transcribe_gemini(np.full(16000, 3000, dtype=np.int16).tobytes(), "k") == ""
+
+
+@pytest.mark.parametrize("raw, clean", [
+    ("<noise>", ""), ("[music]", ""), ("(silence)", ""),
+    ("hello <noise> world", "hello world"), ("call (Mom) now", "call (Mom) now"),
+])
+def test_clean_transcript_drops_non_speech_tags(raw, clean):
+    assert batch.clean_transcript(raw) == clean
+
+
+def test_transcribe_gemini_both_fail_mentions_both_errors(monkeypatch):
+    monkeypatch.setattr(batch, "get_interactions", lambda key, timeout: FakeInteractions(RuntimeError("quota project missing")))
+
+    def boom(*a, **k):
+        raise RuntimeError("Connection reset")
+
+    monkeypatch.setattr(batch, "generate_content", boom)
+    with pytest.raises(STTError, match="backup model failed too"):
+        batch.transcribe_gemini(PCM, "k")
+
+
+def test_get_interactions_disables_sdk_retries():
+    from core.gemini_client import get_interactions
+
+    resource = get_interactions("test-key", 7.0)
+    assert resource._client.max_retries == 0 and resource._client.timeout == 7.0
 
 
 class FakeResp:

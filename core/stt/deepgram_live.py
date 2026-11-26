@@ -89,7 +89,8 @@ class DeepgramLiveSession(StreamingSession):
                 break
             time.sleep(0.02)
         else:
-            logger.warning("Deepgram: timed out waiting for the final transcript.")
+            self.timed_out = True
+            logger.warning(f"Deepgram: timed out waiting for the final transcript. State: {self.diagnostics()}")
         return self.transcript()
 
     def close(self) -> None:
