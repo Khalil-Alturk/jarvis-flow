@@ -5,7 +5,7 @@ import webbrowser
 
 import customtkinter as ctk
 
-from gui import startup, theme
+from gui import startup, theme, ui_thread
 from gui.settings_tabs.base import SettingsTab
 
 logger = logging.getLogger(__name__)
@@ -51,10 +51,12 @@ class GeneralTab(SettingsTab):
             row=0, column=1, sticky="w")
 
         self.section("Wake word", "Say the wake word to start a voice command hands-free.")
-        self.check("Enable wake word", "wake_word.enabled")
+        self.wake_enabled = self.check("Enable wake word", "wake_word.enabled")
+        self._last_wake_enabled = bool(self.config.get("wake_word.enabled", True))
         self.choice("Wake word model", "wake_word.model", WAKE_MODELS)
         self.slider("Sensitivity threshold", "wake_word.threshold", 0.1, 0.95, 85, fmt="{:.2f}",
                     hint="Lower triggers more easily; raise it if Jarvis wakes by accident.")
+        self.config.subscribe(ui_thread.coalesced(self._sync_wake_enabled))
 
         self.section("System")
         self._startup_row = self.row()
@@ -68,7 +70,17 @@ class GeneralTab(SettingsTab):
 
     def load(self):
         super().load()
+        self._last_wake_enabled = bool(self.config.get("wake_word.enabled", True))
         self.startup_var.set(startup.is_enabled())
+
+    def on_show(self):
+        self._sync_wake_enabled()
+
+    def _sync_wake_enabled(self):
+        current = bool(self.config.get("wake_word.enabled", True))
+        if current != self._last_wake_enabled:
+            self._last_wake_enabled = current
+            self.wake_enabled.var.set(current)
 
     def after_save(self) -> str | None:
         wanted = bool(self.startup_var.get())

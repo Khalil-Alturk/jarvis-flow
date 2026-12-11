@@ -45,22 +45,102 @@ class Ear:
         self._token = None
         self._busy = threading.Event()
         self._running = False
+        self._lock = threading.Lock()
+        self._loading: str | None = None
+        self._failed_model: str | None = None
+        self._loop_thread: threading.Thread | None = None
         self.blocked = lambda: False  # set by the runtime, e.g. "dictation is recording"
+
+    @property
+    def is_listening_for_wake_word(self) -> bool:
+        with self._lock:
+            return self._running and self._token is not None
+
+    @property
+    def is_loading(self) -> bool:
+        with self._lock:
+            return self._loading is not None
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
-        self._running = True
-        threading.Thread(target=self._load_model, name="wakeword-load", daemon=True).start()
-        self._token = self.audio.subscribe(self._on_block)
-        threading.Thread(target=self._loop, name="wakeword", daemon=True).start()
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+        if hasattr(self.config, "subscribe"):
+            self.config.subscribe(self._on_config_change)
+        if not self.config.get("wake_word.enabled", True):
+            logger.info("Wake word disabled at startup; skipping model load.")
+        self._sync_state()
 
     def stop(self):
-        self._running = False
-        if self._token is not None:
-            self.audio.unsubscribe(self._token)
+        if hasattr(self.config, "unsubscribe"):
+            self.config.unsubscribe(self._on_config_change)
+        with self._lock:
+            self._running = False
+            token, self._token = self._token, None
+            self._loop_thread = None
+        if token is not None:
+            self.audio.unsubscribe(token)
+        self._drain_blocks()
+        self._wake_loop()
 
-    def _load_model(self):
-        name = self.config.get("wake_word.model", "hey_jarvis")
+    def _on_config_change(self):
+        self._sync_state()
+
+    def _sync_state(self):
+        enabled = bool(self.config.get("wake_word.enabled", True))
+        wanted_model = self.config.get("wake_word.model", "hey_jarvis")
+        start_load = None
+        start_loop = False
+        unsubscribe_token = None
+
+        with self._lock:
+            if not self._running:
+                return
+            if not enabled:
+                self._failed_model = None
+                if self._token is not None:
+                    unsubscribe_token, self._token = self._token, None
+            else:
+                if self._token is None:
+                    self._token = self.audio.subscribe(self._on_block)
+                if self._loop_thread is None:
+                    self._loop_thread = threading.Thread(target=self._loop, name="wakeword", daemon=True)
+                    start_loop = True
+                if self.model_name != wanted_model:
+                    if self.model is not None:
+                        self.model = None
+                        self.model_name = None
+                    if self._failed_model != wanted_model and self._loading != wanted_model:
+                        self._loading = wanted_model
+                        start_load = wanted_model
+
+        if unsubscribe_token is not None:
+            self.audio.unsubscribe(unsubscribe_token)
+            self._drain_blocks()
+            self._wake_loop()
+            logger.info("Wake word disabled.")
+        if start_loop:
+            self._loop_thread.start()
+        if start_load is not None:
+            threading.Thread(target=self._load_model, args=(start_load,), name="wakeword-load", daemon=True).start()
+
+    def _drain_blocks(self):
+        while not self._blocks.empty():
+            try:
+                self._blocks.get_nowait()
+            except queue.Empty:
+                break
+
+    def _wake_loop(self):
+        try:
+            self._blocks.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _load_model(self, name: str | None = None):
+        name = name or self.config.get("wake_word.model", "hey_jarvis")
         try:
             from openwakeword.model import Model
             from openwakeword.utils import download_models
@@ -69,46 +149,83 @@ class Ear:
                 download_models(model_names=[name])
             except Exception as e:
                 logger.debug(f"openWakeWord download skipped: {e}")
-            self.model = Model(wakeword_models=[name], inference_framework="onnx")
-            self.model_name = name
+            loaded = Model(wakeword_models=[name], inference_framework="onnx")
+            stale = False
+            with self._lock:
+                if self._loading == name:
+                    self._loading = None
+                if self.config.get("wake_word.model", "hey_jarvis") == name:
+                    self.model = loaded
+                    self.model_name = name
+                    self._failed_model = None
+                else:
+                    stale = True
+            if stale:
+                self._sync_state()
+                return
             logger.info(f"Wake word ready: '{name.replace('_', ' ')}'")
             if self.app_state and self.app_state.status == "Starting":
                 self.app_state.status = "Idle"
         except Exception as e:
+            with self._lock:
+                if self._loading == name:
+                    self._loading = None
+                self._failed_model = name
+                notify = self._running and bool(self.config.get("wake_word.enabled", True))
             logger.error(f"Wake word model '{name}' failed to load: {e}. Voice commands still work via the Talk button.")
-            if self.app_state:
+            if notify and self.app_state:
                 self.app_state.notify_event("error", f"Wake word unavailable: {e}")
 
     # ------------------------------------------------------------ detection
     def _on_block(self, data: bytes):
+        if self._token is None:
+            return
         try:
             self._blocks.put_nowait(data)
         except queue.Full:
             pass
 
     def _loop(self):
-        while self._running:
-            try:
-                block = self._blocks.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if self.model is None or self._busy.is_set() or self.blocked():
-                continue
-            if not self.config.get("wake_word.enabled", True) or (self.app_state and self.app_state.is_paused):
-                continue
-            if self.config.get("wake_word.model", "hey_jarvis") != self.model_name:
-                self.model = None
-                threading.Thread(target=self._load_model, daemon=True).start()
-                continue
-            scores = self.model.predict(np.frombuffer(block, dtype=np.int16))
-            score = max(scores.values()) if scores else 0.0
-            threshold = float(self.config.get("wake_word.threshold", 0.5))
-            if self.mouth and self.mouth.is_speaking:
-                threshold += SPEAKING_THRESHOLD_BOOST
-            if score >= threshold:
-                logger.info(f"Wake word detected (score {score:.2f})")
-                self.model.reset()
-                self.trigger()
+        me = threading.current_thread()
+        try:
+            while self._running:
+                try:
+                    block = self._blocks.get(timeout=0.5)
+                except queue.Empty:
+                    block = None
+                if block is None:
+                    with self._lock:
+                        if not self._running or self._token is None:
+                            if self.model is not None:
+                                try:
+                                    self.model.reset()
+                                except Exception:
+                                    pass
+                            if self._loop_thread is me:
+                                self._loop_thread = None
+                            return
+                    continue
+                model = self.model
+                if model is None or self._busy.is_set() or self.blocked():
+                    continue
+                if not self.config.get("wake_word.enabled", True) or (self.app_state and self.app_state.is_paused):
+                    continue
+                if self.config.get("wake_word.model", "hey_jarvis") != self.model_name:
+                    self._sync_state()
+                    continue
+                scores = model.predict(np.frombuffer(block, dtype=np.int16))
+                score = max(scores.values()) if scores else 0.0
+                threshold = float(self.config.get("wake_word.threshold", 0.5))
+                if self.mouth and self.mouth.is_speaking:
+                    threshold += SPEAKING_THRESHOLD_BOOST
+                if score >= threshold:
+                    logger.info(f"Wake word detected (score {score:.2f})")
+                    model.reset()
+                    self.trigger()
+        finally:
+            with self._lock:
+                if self._loop_thread is me:
+                    self._loop_thread = None
 
     # -------------------------------------------------------------- command
     def trigger(self):
@@ -140,13 +257,10 @@ class Ear:
             self._report_nothing(f"Voice command failed: {e}", True)
         finally:
             # Drop audio that queued up while we were busy so it can't re-trigger.
-            while not self._blocks.empty():
-                try:
-                    self._blocks.get_nowait()
-                except queue.Empty:
-                    break
-            if self.model is not None:
-                self.model.reset()
+            self._drain_blocks()
+            model = self.model
+            if model is not None:
+                model.reset()
             self._busy.clear()
 
     def _report_nothing(self, reason: str, is_error: bool):
